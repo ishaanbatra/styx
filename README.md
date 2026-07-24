@@ -226,7 +226,8 @@ work is needed, call `collect` with `wait: true` instead of polling; it blocks,
 streams the same heartbeats, and returns the result inline. A `timeout_s`
 expiry or Esc detaches only the wait, leaving the tasks running and
 collectible. For very long dispatches, raise your MCP client's tool-call
-timeout (Claude Code: `MCP_TOOL_TIMEOUT`).
+timeout (Claude Code: `MCP_TOOL_TIMEOUT`). For long pipelines, hosts that
+support per-server timeout settings should raise the styx server timeout.
 
 ## Configuration
 

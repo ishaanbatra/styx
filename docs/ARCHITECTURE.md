@@ -5,7 +5,7 @@ owns:
   - "testdata/**"
   - "eval/**"
   - "e2e/**"
-last_verified: 2026-07-24 # ship surfaces gh PR-creation failures through CLI and MCP metadata
+last_verified: 2026-07-24 # pipeline_run emits MCP progress heartbeats during long pipelines
 ---
 
 # Styx Architecture
@@ -1675,6 +1675,11 @@ without a nil check. Calling the emitter writes a
 line via `s.write`, interleaved with (but never colliding with) the eventual
 `tools/call` response — stdout carries JSON-RPC exclusively, so this is the
 only channel for mid-call narration; `logStatus` stays on stderr.
+`pipeline_run` also emits a progress heartbeat every 60 seconds while a
+pipeline is active, preventing host no-progress timeouts during a long silent
+model turn. Heartbeats and research/debug stage narration share one
+mutex-guarded monotonic counter, stop when the handler returns, and honor call
+context cancellation.
 
 **Concurrent `tools/call`, cancellation, and the Serial lane.**
 `tools/call` requests run concurrently, one goroutine per call, tracked by

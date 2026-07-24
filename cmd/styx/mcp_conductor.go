@@ -207,12 +207,15 @@ func (d *conductorDeps) anyLive() bool {
 // sees "Round 2/6: critiquing draft" instead of a silent multi-minute call.
 // The count is dimensionless but monotonic, as MCP progress requires.
 type progressFnWriter struct {
+	mu  sync.Mutex
 	fn  func(progress float64, message string)
 	buf []byte
 	n   float64
 }
 
 func (w *progressFnWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	w.buf = append(w.buf, p...)
 	for {
 		i := bytes.IndexByte(w.buf, '\n')
@@ -224,8 +227,45 @@ func (w *progressFnWriter) Write(p []byte) (int, error) {
 		if line == "" {
 			continue
 		}
-		w.n++
-		w.fn(w.n, line)
+		w.notifyLocked(line)
+	}
+}
+
+func (w *progressFnWriter) notify(message string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.notifyLocked(message)
+}
+
+func (w *progressFnWriter) notifyLocked(message string) {
+	w.n++
+	w.fn(w.n, message)
+}
+
+// startPipelineHeartbeat keeps an otherwise-silent pipeline visible to MCP
+// hosts. It shares progressFnWriter's counter with stage narration so progress
+// values remain monotonic even when a heartbeat and narration race.
+func startPipelineHeartbeat(ctx context.Context, w *progressFnWriter, pipelineName string, interval time.Duration) func() {
+	heartbeatCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	started := time.Now()
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-heartbeatCtx.Done():
+				return
+			case <-ticker.C:
+				elapsedMinutes := int(time.Since(started) / time.Minute)
+				w.notify(fmt.Sprintf("%s: still running (%dm elapsed)", pipelineName, elapsedMinutes))
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
 	}
 }
 
@@ -491,6 +531,10 @@ type dispatchArgs struct {
 // conductorTools builds the dispatch + thread_status tool set bound to d.
 // Task 5 appends memory_save + pipeline_run to the same slice.
 func conductorTools(d *conductorDeps) []mcpserver.Tool {
+	return conductorToolsWithHeartbeatInterval(d, time.Minute)
+}
+
+func conductorToolsWithHeartbeatInterval(d *conductorDeps, heartbeatInterval time.Duration) []mcpserver.Tool {
 	return []mcpserver.Tool{
 		{
 			Name: "dispatch",
@@ -797,7 +841,10 @@ func conductorTools(d *conductorDeps) []mcpserver.Tool {
 				// run must not look identical to a hang.
 				prog := d.a.progress
 				if fn, ok := mcpserver.ProgressFn(ctx); ok {
-					prog = progress.New(&progressFnWriter{fn: fn}, false, false)
+					progressWriter := &progressFnWriter{fn: fn}
+					prog = progress.New(progressWriter, false, false)
+					stopHeartbeat := startPipelineHeartbeat(ctx, progressWriter, in.Pipeline, heartbeatInterval)
+					defer stopHeartbeat()
 				}
 				switch in.Pipeline { // same calls as the REPL pipelines map (repl.go:625)
 				case "research":
