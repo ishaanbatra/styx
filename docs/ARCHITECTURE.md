@@ -5,7 +5,7 @@ owns:
   - "testdata/**"
   - "eval/**"
   - "e2e/**"
-last_verified: 2026-07-24 # CLI rate-limit stderr classification verified
+last_verified: 2026-07-24 # parallel review budget/breaker fallback verified
 ---
 
 # Styx Architecture
@@ -491,6 +491,11 @@ stack/failing-test vocabulary. `styx route --explain` prints the full trace via
 Budget/reliability degradation: if the chosen channel's `UsedPct` (max of
 5h/weekly message percentages) ≥ its `cap_pct`, or its failure circuit is open,
 the router walks the fallback chain and marks the Decision `Degraded`.
+Parallel rules apply the same check to each target. An unavailable slot takes
+the first available rule fallback whose channel is not already used by another
+slot; substitutions mark the Decision `Degraded` and name the slot and cause in
+`Reason`. If no non-colliding fallback is available, the configured target is
+kept, but the degraded reason makes that condition visible to review narration.
 Per-channel caps also carry optional `timeout_minutes` for non-interactive
 subprocess sends; unset claude/codex/agy timeouts default to 10 minutes in app
 wiring. `Brain` configures the planned local ollama routing brain and memory

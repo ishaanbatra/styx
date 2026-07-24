@@ -67,7 +67,8 @@ type Decision struct {
 	ParallelTargets []ChannelModel
 	SynthesizeWith  ChannelModel
 
-	// Degraded is true when budget or reliability checks caused fallback selection.
+	// Degraded is true when budget or reliability checks caused fallback
+	// selection or left an unavailable parallel target in place.
 	Degraded bool
 
 	// Capability-floor fields (v2). Floor is the minimum tier the request's
@@ -106,16 +107,66 @@ func (r *Router) Route(ctx context.Context, req Request) (Decision, error) {
 			}
 			targets = append(targets, cm)
 		}
+		fallback := make([]ChannelModel, 0, len(rule.Fallback))
+		for _, f := range rule.Fallback {
+			cm, err := parseChannelModel(f)
+			if err != nil {
+				return Decision{}, err
+			}
+			fallback = append(fallback, cm)
+		}
 		synth, err := parseChannelModel(rule.SynthesizeWith)
 		if err != nil {
 			return Decision{}, err
+		}
+
+		// Preserve independent reviewers: an unavailable slot may use a rule
+		// fallback only when that fallback's channel is not assigned to another
+		// slot. Availability is channel-scoped, so model variants do not evade a
+		// cap or open breaker.
+		usedChannels := make(map[string]int, len(targets))
+		for _, target := range targets {
+			usedChannels[target.Channel]++
+		}
+		degraded := false
+		var notes []string
+		for i, target := range targets {
+			cause := r.unavailableCause(ctx, target.Channel)
+			if cause == "" {
+				continue
+			}
+			degraded = true
+			usedChannels[target.Channel]--
+
+			substituted := false
+			for _, candidate := range fallback {
+				if usedChannels[candidate.Channel] > 0 || r.unavailable(ctx, candidate.Channel) {
+					continue
+				}
+				targets[i] = candidate
+				usedChannels[candidate.Channel]++
+				notes = append(notes, fmt.Sprintf("slot %d %s unavailable (%s); substituted %s",
+					i+1, cmStr(target), cause, cmStr(candidate)))
+				substituted = true
+				break
+			}
+			if !substituted {
+				usedChannels[target.Channel]++
+				notes = append(notes, fmt.Sprintf("slot %d %s unavailable (%s); no available non-colliding fallback, kept target",
+					i+1, cmStr(target), cause))
+			}
+		}
+
+		reason := fmt.Sprintf("matched rule #%d (parallel)", idx)
+		if len(notes) > 0 {
+			reason += "; " + strings.Join(notes, "; ")
 		}
 		return Decision{
 			Channel: targets[0].Channel, Model: targets[0].Model,
 			Effort:  rule.Effort,
 			RuleIdx: idx, Parallel: true,
 			ParallelTargets: targets, SynthesizeWith: synth,
-			Reason: fmt.Sprintf("matched rule #%d (parallel)", idx),
+			Reason: reason, Degraded: degraded,
 		}, nil
 	}
 
@@ -316,10 +367,17 @@ func signalsContainAll(have, want []string) bool {
 // unavailable reports whether a channel should be routed around: over its
 // budget cap or with an open failure circuit.
 func (r *Router) unavailable(ctx context.Context, ch string) bool {
+	return r.unavailableCause(ctx, ch) != ""
+}
+
+func (r *Router) unavailableCause(ctx context.Context, ch string) string {
 	if r.overCap(ctx, ch) {
-		return true
+		return "over-cap"
 	}
-	return r.Breaker != nil && r.Breaker.Broken(ctx, ch)
+	if r.Breaker != nil && r.Breaker.Broken(ctx, ch) {
+		return "breaker-open"
+	}
+	return ""
 }
 
 func (r *Router) overCap(ctx context.Context, channel string) bool {

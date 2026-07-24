@@ -47,6 +47,9 @@ func runReviewSynthesized(a *app, ctx context.Context, prog *progress.Tracker, r
 	if err != nil {
 		return "", err
 	}
+	if dec.Degraded {
+		logStatus("review routing degraded: %s", dec.Reason)
+	}
 	if !dec.Parallel {
 		// Single-channel fallback: use raw (undecorated) channel, narrate ourselves.
 		ch, ok := a.channels[dec.Channel]
