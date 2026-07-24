@@ -5,7 +5,7 @@ owns:
   - "testdata/**"
   - "eval/**"
   - "e2e/**"
-last_verified: 2026-07-24 # configurable Ollama host resolution and migration verified
+last_verified: 2026-07-24 # CLI rate-limit stderr classification verified
 ---
 
 # Styx Architecture
@@ -341,7 +341,10 @@ counts in `Response` are `len/4` estimates.
   is a timeout, while the same signal against a live context is an external
   kill (for example jetsam, a user, or a supervisor) and is labeled `killed`.
   On Windows, where POSIX signals are unavailable, a dead context remains the
-  timeout signature. agy is headless-only and always passes
+  timeout signature. Non-signal subprocess failures are classified as `429`
+  when captured stderr contains a case-insensitive rate-limit phrase or a
+  standalone `429` token; this matcher is best-effort pending capture of real
+  provider CLI stderr. agy is headless-only and always passes
   `--dangerously-skip-permissions`.
 - `Write` requests grant autonomous file access: claude prepends
   `--dangerously-skip-permissions`; codex runs `exec --sandbox workspace-write`.

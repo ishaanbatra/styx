@@ -73,3 +73,36 @@ func TestContract_BudgetReachable(t *testing.T) {
 		t.Errorf("UsedPct = %.2f, want 12.5", got.UsedPct)
 	}
 }
+
+func TestLooksRateLimited(t *testing.T) {
+	tests := []struct {
+		name   string
+		stderr string
+		want   bool
+	}{
+		{name: "rate limit", stderr: "rate limit reached", want: true},
+		{name: "rate limit case insensitive", stderr: "RATE LIMIT REACHED", want: true},
+		{name: "hyphenated rate limit", stderr: "request is rate-limited", want: true},
+		{name: "too many requests", stderr: "Too Many Requests", want: true},
+		{name: "quota exceeded", stderr: "Your Quota Exceeded", want: true},
+		{name: "usage limit", stderr: "monthly Usage Limit reached", want: true},
+		{name: "standalone 429", stderr: "HTTP status 429: retry later", want: true},
+		{name: "parenthesized 429", stderr: "request failed (429)", want: true},
+		{name: "embedded leading digits", stderr: "status 1429", want: false},
+		{name: "embedded trailing digits", stderr: "status 4290", want: false},
+		{name: "embedded leading letters", stderr: "error429", want: false},
+		{name: "embedded trailing letters", stderr: "429errors", want: false},
+		{name: "underscore is token character", stderr: "status_429_retry", want: false},
+		{name: "quota without exceeded", stderr: "quota remaining: zero", want: false},
+		{name: "unrelated failure", stderr: "authentication failed", want: false},
+		{name: "empty", stderr: "", want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := looksRateLimited(tt.stderr); got != tt.want {
+				t.Errorf("looksRateLimited(%q) = %v, want %v", tt.stderr, got, tt.want)
+			}
+		})
+	}
+}
