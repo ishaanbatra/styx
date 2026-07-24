@@ -417,10 +417,15 @@ func ensureFirstRun() error {
 		return err
 	}
 	if _, err := os.Stat(routingPath); os.IsNotExist(err) {
-		if err := onboard.SeedRouting(routingPath, defaultRoutingTOML); err != nil {
+		ranWizard, err := onboard.SeedRouting(routingPath, defaultRoutingTOML)
+		if err != nil {
 			return fmt.Errorf("seed default routing.toml: %w", err)
 		}
-		logStatus("wrote default routing.toml to %s", routingPath)
+		if ranWizard {
+			logStatus("completed first-run routing wizard at %s", routingPath)
+		} else {
+			logStatus("first-run wizard skipped (non-interactive or disabled); wrote default routing.toml to %s; review it and run `styx doctor`", routingPath)
+		}
 	}
 	// Auto-upgrade: v0.2 rewrites gemini:* -> agy, later migrations inject the
 	// implement/debug/dead-code/map-impact/cross-repo/PR-drafting rules, pin agy

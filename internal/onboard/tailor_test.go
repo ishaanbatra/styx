@@ -1,6 +1,8 @@
 package onboard
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 
@@ -8,6 +10,27 @@ import (
 
 	"github.com/ishaanbatra/styx/internal/config"
 )
+
+func TestSeedRoutingNonInteractiveFallback(t *testing.T) {
+	t.Setenv("CI", "1")
+	path := filepath.Join(t.TempDir(), "routing.toml")
+	const content = "# unchanged default\n"
+
+	ranWizard, err := SeedRouting(path, content)
+	if err != nil {
+		t.Fatalf("SeedRouting: %v", err)
+	}
+	if ranWizard {
+		t.Fatal("SeedRouting reported a wizard run in CI")
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read seeded routing: %v", err)
+	}
+	if string(got) != content {
+		t.Fatalf("seeded routing = %q, want unchanged default %q", got, content)
+	}
+}
 
 const routingFixture = `# comments remain hand-editable
 [budget]

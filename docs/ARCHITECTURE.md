@@ -5,7 +5,7 @@ owns:
   - "testdata/**"
   - "eval/**"
   - "e2e/**"
-last_verified: 2026-07-24 # parallel review budget/breaker fallback verified
+last_verified: 2026-07-24 # onboarding, PR drafting, and shipgate hardening verified
 ---
 
 # Styx Architecture
@@ -152,7 +152,10 @@ Shared pieces:
   uses the shared host resolver (environment then built-in default, because no
   routing file exists yet); every other path
   atomically writes `defaultRoutingTOML` byte-for-byte, preserving scripted
-  and e2e behavior. The interactive path probes `claude`/`codex`/`agy` via
+  and e2e behavior. `SeedRouting` reports which branch ran so `ensureFirstRun`
+  can distinguish a completed wizard from the fallback and tell fallback users
+  to review the seeded file and run `styx doctor`. The interactive path probes
+  `claude`/`codex`/`agy` via
   `exec.LookPath` and Ollama via its local `/api/tags` endpoint, preselects a
   `huh` subscription multi-select, and atomically writes a comment-preserving,
   hand-editable tailored routing file. Its pure `TailorRouting` filters or
@@ -1258,9 +1261,13 @@ explicit PR-creation-failed result rather than calling it skipped.
 
 `cmd/styx/pr_draft.go` runs `pr.title` and `pr.body` independently through
 `internal/microtask`: primary, at most one lazily resolved fallback, then a
-deterministic static value. Strict JSON decoding, length/shape checks,
+deterministic static value. PR titles use strict JSON directly; PR bodies first
+remove an optional whole-response Markdown code fence and one enclosing
+angle-bracket wrapper, then retain strict decoding. Length/shape checks,
 evidence-grounding, contradiction checks, secret-like text rejection, and
-label allowlisting validate model prose. Every transport attempt writes usage;
+label allowlisting validate model prose. A check with zero attempts renders
+as `not run`, while an attempted failure retains its attempt count. Every
+transport attempt writes usage;
 successful sends remain usage successes even when their prose fails validation,
 so validation cannot open an operational channel breaker. Outcomes separately
 carry validation error kinds plus `verb:<verb>`, `escalated`, and
@@ -1503,7 +1510,7 @@ commits made directly by the conductor carry the styx trailer.
 
 ## Shipgate (internal/shipgate)
 
-Server-side confirmation for ship-risk MCP actions — commit/push/PR — before the MCP server executes them. The gate is isolated from styx business logic (stdlib only) so it holds for any MCP host. Supports three modes: `handshake` (default) relays a single-use token through the brain for user confirmation; `tty` prompts on `/dev/tty` directly, bypassing the brain; `off` allows all actions (scripting). Tokens expire after 10 minutes and are bound to their action — reuse is denied, and a token for one action does not unlock another. See conductor spec §6.
+Server-side confirmation for ship-risk MCP actions — commit/push/PR — before the MCP server executes them. The gate is isolated from styx business logic (stdlib only) so it holds for any MCP host. Supports three modes: `handshake` (default) relays a single-use token through the brain for user confirmation; `tty` prompts on `/dev/tty` directly, bypassing the brain; `off` allows all actions (scripting). Tokens expire after 10 minutes, the handshake message states that TTL, and tokens are bound to their action — reuse is denied, and a token for one action does not unlock another. See conductor spec §6.
 
 ## Route gate — `styx hook` (cmd/styx/hook.go)
 

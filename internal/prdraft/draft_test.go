@@ -1,6 +1,7 @@
 package prdraft
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -41,6 +42,36 @@ func TestStrictParsers(t *testing.T) {
 			}
 			if (err == nil) != tt.ok {
 				t.Fatalf("err = %v, want ok=%t", err, tt.ok)
+			}
+		})
+	}
+}
+
+func TestParseBodyAcceptsCommonResponseWrappers(t *testing.T) {
+	const clean = `{"summary_bullets":["Fix parser"],"test_plan_bullets":["Exercise parser cases"],"reviewer_checklist":["Inspect parser behavior"],"release_note":"Parser fixes.","label_suggestions":["bug"]}`
+	want := BodyDraft{
+		SummaryBullets:    []string{"Fix parser"},
+		TestPlanBullets:   []string{"Exercise parser cases"},
+		ReviewerChecklist: []string{"Inspect parser behavior"},
+		ReleaseNote:       "Parser fixes.",
+		LabelSuggestions:  []string{"bug"},
+	}
+	tests := []struct {
+		name string
+		raw  string
+	}{
+		{name: "clean JSON", raw: clean},
+		{name: "markdown fenced JSON", raw: "```json\n" + clean + "\n```"},
+		{name: "angle bracket wrapped JSON", raw: "<" + clean + ">"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := ParseBody(tt.raw)
+			if err != nil {
+				t.Fatalf("ParseBody: %v", err)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("ParseBody() = %#v, want %#v", got, want)
 			}
 		})
 	}
@@ -131,6 +162,25 @@ func TestRenderBodyOwnsFactsAndMetadata(t *testing.T) {
 	}
 	if got := strings.Join(Labels(ctx, validBody()), ","); got != "bug,tests" {
 		t.Errorf("labels = %q, want bug,tests", got)
+	}
+}
+
+func TestCheckDescriptionDistinguishesNotRunFromFailed(t *testing.T) {
+	tests := []struct {
+		name  string
+		check CheckState
+		want  string
+	}{
+		{name: "not run", check: CheckState{}, want: "not run"},
+		{name: "attempted but failed", check: CheckState{Attempts: 2}, want: "not completed successfully after 2 attempt(s)"},
+		{name: "successful", check: CheckState{Successful: true, Attempts: 1}, want: "completed successfully after 1 attempt(s)"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := checkDescription(tt.check); got != tt.want {
+				t.Fatalf("checkDescription() = %q, want %q", got, tt.want)
+			}
+		})
 	}
 }
 

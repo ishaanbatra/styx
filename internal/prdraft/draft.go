@@ -42,13 +42,34 @@ func ParseTitle(raw string) (TitleDraft, error) {
 	return draft, nil
 }
 
-// ParseBody strictly decodes one JSON object with no unknown fields or tail.
+// ParseBody decodes one JSON object with no unknown fields or tail after
+// removing common whole-response wrappers emitted by local models.
 func ParseBody(raw string) (BodyDraft, error) {
 	var draft BodyDraft
-	if err := strictJSON(raw, &draft); err != nil {
+	if err := strictJSON(normalizeBodyJSON(raw), &draft); err != nil {
 		return BodyDraft{}, fmt.Errorf("parse PR body: %w", err)
 	}
 	return draft, nil
+}
+
+func normalizeBodyJSON(raw string) string {
+	raw = stripMarkdownFence(strings.TrimSpace(raw))
+	if strings.HasPrefix(raw, "<") && strings.HasSuffix(raw, ">") {
+		raw = strings.TrimSpace(raw[1 : len(raw)-1])
+	}
+	return stripMarkdownFence(raw)
+}
+
+func stripMarkdownFence(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if !strings.HasPrefix(raw, "```") || !strings.HasSuffix(raw, "```") {
+		return raw
+	}
+	lineEnd := strings.IndexByte(raw, '\n')
+	if lineEnd < 0 {
+		return raw
+	}
+	return strings.TrimSpace(raw[lineEnd+1 : len(raw)-3])
 }
 
 func strictJSON(raw string, dst any) error {
@@ -276,6 +297,9 @@ func checkDescription(check CheckState) string {
 			return "skipped"
 		}
 		return "skipped: " + reason
+	}
+	if check.Attempts == 0 && !check.Successful {
+		return "not run"
 	}
 	status := "not completed successfully"
 	if check.Successful {

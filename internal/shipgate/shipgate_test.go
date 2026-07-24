@@ -20,6 +20,9 @@ func TestHandshake(t *testing.T) {
 		if !strings.Contains(r.Message, r.Token) {
 			t.Fatalf("message must carry the token for the brain to relay: %+v", r)
 		}
+		if !strings.Contains(r.Message, "expires in 10 minutes") {
+			t.Fatalf("message must state the token TTL: %+v", r)
+		}
 	})
 
 	t.Run("valid token allows once", func(t *testing.T) {
@@ -42,12 +45,27 @@ func TestHandshake(t *testing.T) {
 		}
 	})
 
-	t.Run("expired token denied", func(t *testing.T) {
+	t.Run("token remains valid before ten minutes", func(t *testing.T) {
 		g := New(ModeHandshake)
 		base := time.Now()
 		g.now = func() time.Time { return base }
 		r1, _ := g.Check("dispatch:codex", "")
-		g.now = func() time.Time { return base.Add(11 * time.Minute) }
+		g.now = func() time.Time { return base.Add(10*time.Minute - time.Second) }
+		r2, _ := g.Check("dispatch:codex", r1.Token)
+		if !r2.Allowed {
+			t.Fatal("token must remain valid until its ten-minute TTL")
+		}
+	})
+
+	t.Run("token expires at ten minutes", func(t *testing.T) {
+		g := New(ModeHandshake)
+		if g.ttl != 10*time.Minute {
+			t.Fatalf("token TTL = %s, want 10m", g.ttl)
+		}
+		base := time.Now()
+		g.now = func() time.Time { return base }
+		r1, _ := g.Check("dispatch:codex", "")
+		g.now = func() time.Time { return base.Add(10 * time.Minute) }
 		r2, _ := g.Check("dispatch:codex", r1.Token)
 		if r2.Allowed {
 			t.Fatal("expired token must be denied")
