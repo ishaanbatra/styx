@@ -26,7 +26,7 @@ Return only JSON lines, nothing else.`
 // writes the result to the board. Strictly best-effort: every failure path
 // leaves the mechanical layer (renderer + stall flag) untouched.
 type Watcher struct {
-	BaseURL   string // e.g. http://localhost:11434
+	BaseURL   string // Ollama HTTP endpoint
 	Model     string
 	KeepAlive string // ollama model residency policy from routing config
 	Board     *Board

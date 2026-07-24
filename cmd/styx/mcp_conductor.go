@@ -73,7 +73,7 @@ func newConductorDeps(a *app, rootCtx context.Context) *conductorDeps {
 	d := &conductorDeps{
 		a:        a,
 		gate:     shipgate.New(shipgate.Mode(a.routing.Conductor.ShipGate)),
-		emb:      memory.NewOllamaEmbedder("http://localhost:11434", a.routing.Brain.EmbedModel),
+		emb:      memory.NewOllamaEmbedder(a.routing.Ollama.Host, a.routing.Brain.EmbedModel),
 		board:    board,
 		reg:      newTaskRegistry(rootCtx, a.routing.Conductor.MaxBackgroundTasks, board),
 		managers: map[string]*managed{},
@@ -113,7 +113,7 @@ func newConductorDeps(a *app, rootCtx context.Context) *conductorDeps {
 	// REPL's, gated on Task 5's ollama_enabled upgrade flag.
 	if a.routing.Watch.OllamaEnabled {
 		w := &activity.Watcher{
-			BaseURL:   "http://localhost:11434",
+			BaseURL:   a.routing.Ollama.Host,
 			Model:     a.routing.Brain.Model,
 			KeepAlive: a.routing.Ollama.KeepAlive,
 			Board:     board,

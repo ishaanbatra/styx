@@ -231,7 +231,8 @@ support per-server timeout settings should raise the styx server timeout.
 
 ## Configuration
 
-- `~/.config/styx/routing.toml` — routing rules + budget caps (you edit this)
+- `~/.config/styx/routing.toml` — routing rules + budget caps; `[ollama].host`
+  overrides `OLLAMA_HOST` (scheme-less `host:port` is accepted)
 - `~/.config/styx/projects.toml` — registered projects (auto-managed)
 - `~/.config/styx/state/usage.db` — append-only sqlite usage log
 - `~/.config/styx/state/memory/<id>.db` — per-project memory, keyed by stable project id

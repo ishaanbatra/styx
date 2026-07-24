@@ -617,7 +617,7 @@ func mcpTools(a *app) []mcpserver.Tool {
 					return nil, fmt.Errorf("recall: open global memory: %w", err)
 				}
 				defer globalStore.Close()
-				emb := memory.NewOllamaEmbedder("http://localhost:11434", a.routing.Brain.EmbedModel)
+				emb := memory.NewOllamaEmbedder(a.routing.Ollama.Host, a.routing.Brain.EmbedModel)
 				return handleRecall(ctx, proj, emb, projStore, globalStore, in)
 			},
 		},
@@ -668,7 +668,7 @@ func cmdMCP(a *app, args []string) error {
 // keep_alive so the first real dispatch/recall doesn't pay a 3-10s cold load.
 // Best-effort: failures are narrated, never fatal (ollama may simply be down).
 func preloadOllamaModels(a *app) {
-	preloadOllamaModelsAt(a, "http://localhost:11434", http.DefaultClient)
+	preloadOllamaModelsAt(a, a.routing.Ollama.Host, http.DefaultClient)
 }
 
 func preloadOllamaModelsAt(a *app, baseURL string, client *http.Client) {

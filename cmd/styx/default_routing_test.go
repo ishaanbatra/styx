@@ -17,6 +17,7 @@ import (
 )
 
 func TestDefaultRouting_NoVersionPins(t *testing.T) {
+	t.Setenv("OLLAMA_HOST", "")
 	dir := t.TempDir()
 	path := filepath.Join(dir, "routing.toml")
 	if err := os.WriteFile(path, []byte(defaultRoutingTOML), 0o644); err != nil {
@@ -72,10 +73,10 @@ func TestDefaultRouting_NoVersionPins(t *testing.T) {
 	if r.Models.RefreshIntervalHours == 0 {
 		t.Error("seeded routing missing [models] (defaults not applied?)")
 	}
-	if r.Ollama.KeepAlive != "5m" || r.Ollama.PreloadModels {
-		t.Errorf("seeded ollama policy = %+v, want keep_alive 5m with preload disabled", r.Ollama)
+	if r.Ollama.Host != "http://localhost:11434" || r.Ollama.KeepAlive != "5m" || r.Ollama.PreloadModels {
+		t.Errorf("seeded ollama policy = %+v, want default host, keep_alive 5m, and preload disabled", r.Ollama)
 	}
-	for _, want := range []string{`[ollama]`, `keep_alive = "5m"`, `preload_models = false`} {
+	for _, want := range []string{`[ollama]`, `host = ""`, `keep_alive = "5m"`, `preload_models = false`} {
 		if !strings.Contains(defaultRoutingTOML, want) {
 			t.Errorf("seeded routing missing %q", want)
 		}

@@ -604,6 +604,9 @@ use  = "gemini:flash"
 	if !result.WatchInjected {
 		t.Error("expected [watch] section to be injected on a config that lacks one")
 	}
+	if !result.OllamaHostInjected {
+		t.Error("expected [ollama] host to be injected on a config that lacks one")
+	}
 	if !result.HostInjected {
 		t.Error("expected [conductor] host to be injected on a config that lacks one")
 	}
@@ -634,6 +637,9 @@ use  = "gemini:flash"
 	b, _ := os.ReadFile(routingPath)
 	if !strings.Contains(string(b), agyPinnedTarget) {
 		t.Errorf("post-upgrade file missing %s: %s", agyPinnedTarget, b)
+	}
+	if !strings.Contains(string(b), "[ollama]\n"+ollamaHostKnob) {
+		t.Errorf("post-upgrade file missing Ollama host knob: %s", b)
 	}
 	for _, verb := range []string{"debug.sweep", "debug.review.codex", "debug.review.claude"} {
 		if !strings.Contains(string(b), `verb = "`+verb+`"`) {
@@ -793,6 +799,56 @@ func TestEnsureFableTier(t *testing.T) {
 	_, changed3 := EnsureFableTier(custom)
 	if changed3 {
 		t.Fatal("user-customized fable mapping must be left alone")
+	}
+}
+
+func TestEnsureOllamaHost(t *testing.T) {
+	tests := []struct {
+		name        string
+		src         string
+		wantHost    string
+		wantChanged bool
+	}{
+		{
+			name:        "existing section gets blank override",
+			src:         "[ollama]\nkeep_alive = \"5m\"\n",
+			wantHost:    `host = ""`,
+			wantChanged: true,
+		},
+		{
+			name:        "missing section gets minimal section",
+			src:         "[budget]\nclaude.cap_pct = 80\n",
+			wantHost:    "[ollama]\n" + ollamaHostKnob,
+			wantChanged: true,
+		},
+		{
+			name:     "custom host is preserved",
+			src:      "[ollama]\nhost = \"https://ollama.example:443\"\n",
+			wantHost: `host = "https://ollama.example:443"`,
+		},
+		{
+			name:     "blank host is preserved",
+			src:      "[ollama]\nhost = \"\"\n",
+			wantHost: `host = ""`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, changed := EnsureOllamaHost(tt.src)
+			if changed != tt.wantChanged {
+				t.Errorf("changed = %t, want %t", changed, tt.wantChanged)
+			}
+			if !strings.Contains(got, tt.wantHost) {
+				t.Errorf("upgraded config missing %q:\n%s", tt.wantHost, got)
+			}
+			if strings.Count(got, "host =") != 1 {
+				t.Errorf("host key count = %d, want 1:\n%s", strings.Count(got, "host ="), got)
+			}
+			again, changed := EnsureOllamaHost(got)
+			if changed || again != got {
+				t.Error("second Ollama host upgrade must be a no-op")
+			}
+		})
 	}
 }
 

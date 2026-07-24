@@ -11,6 +11,8 @@ import (
 
 	"github.com/charmbracelet/huh"
 	"github.com/mattn/go-isatty"
+
+	"github.com/ishaanbatra/styx/internal/config"
 )
 
 const (
@@ -108,7 +110,7 @@ func detectChannels() detection {
 func ollamaReachable() bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://localhost:11434/api/tags", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, config.ResolveOllamaHost("")+"/api/tags", nil)
 	if err != nil {
 		return false
 	}

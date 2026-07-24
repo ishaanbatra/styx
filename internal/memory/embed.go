@@ -23,7 +23,7 @@ type OllamaEmbedder struct {
 }
 
 // NewOllamaEmbedder returns an embedder against baseURL (e.g.
-// "http://localhost:11434") using the given model (e.g. "nomic-embed-text").
+// the configured Ollama endpoint) using the given model (e.g. "nomic-embed-text").
 func NewOllamaEmbedder(baseURL, model string) *OllamaEmbedder {
 	return &OllamaEmbedder{
 		baseURL: baseURL,

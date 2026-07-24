@@ -65,7 +65,7 @@ Propose nothing when the data is thin; fewer, stronger memories beat many weak o
 
 // Digester proposes candidate memories via the local ollama brain model.
 type Digester struct {
-	BaseURL   string // e.g. http://localhost:11434
+	BaseURL   string // Ollama HTTP endpoint
 	Model     string // e.g. qwen2.5-coder:7b
 	KeepAlive string // ollama model residency policy from routing config
 

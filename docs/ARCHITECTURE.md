@@ -5,7 +5,7 @@ owns:
   - "testdata/**"
   - "eval/**"
   - "e2e/**"
-last_verified: 2026-07-24 # tracker write failures are visible; failed verb runs record outcomes
+last_verified: 2026-07-24 # configurable Ollama host resolution and migration verified
 ---
 
 # Styx Architecture
@@ -42,7 +42,7 @@ argv ──► cmd/styx/main.go (global flags: --quiet --verbose --project --dir
               ├── channel/codex    exec `codex exec`
               ├── channel/agy      exec `agy -p --dangerously-skip-permissions [--model <name>]`
               ├── channel/mlx      exec `mlx_lm.generate` (load → generate → exit)
-              └── channel/ollama   HTTP localhost:11434 (resident daemon; auto-launches the app)
+              └── channel/ollama   configured HTTP endpoint (resident daemon; auto-launches the app)
 ```
 
 Every send is recorded in the budget DB; routing degrades down each rule's
@@ -140,13 +140,17 @@ Shared pieces:
   with `"\n- "`. It is a pure enhancement: any failure (store open, recall) is
   narrated via `logStatus` and yields `""` rather than blocking the launch.
 - `default_routing.go` — the seeded `routing.toml` content (`defaultRoutingTOML`).
-  Its `[ollama]` block defaults chat/brain residency to `keep_alive = "5m"`
-  and leaves startup model preloading off, prioritizing memory headroom for
-  cloud CLI subprocesses; users with spare RAM can opt into longer residency
-  or `preload_models = true`.
+  Its `[ollama]` block leaves `host` blank so `OLLAMA_HOST` and then the
+  built-in loopback endpoint remain the runtime defaults, sets chat/brain
+  residency to `keep_alive = "5m"`, and leaves startup model preloading off,
+  prioritizing memory headroom for cloud CLI subprocesses; users with spare
+  RAM can opt into an explicit endpoint, longer residency, or
+  `preload_models = true`.
 - `internal/onboard` — first-run routing setup called only from
   `ensureFirstRun`'s absent-`routing.toml` branch. It requires stdin, stdout,
-  and stderr TTYs with `CI` and `STYX_NO_WIZARD` both unset; every other path
+  and stderr TTYs with `CI` and `STYX_NO_WIZARD` both unset; its Ollama probe
+  uses the shared host resolver (environment then built-in default, because no
+  routing file exists yet); every other path
   atomically writes `defaultRoutingTOML` byte-for-byte, preserving scripted
   and e2e behavior. The interactive path probes `claude`/`codex`/`agy` via
   `exec.LookPath` and Ollama via its local `/api/tags` endpoint, preselects a
@@ -347,7 +351,8 @@ counts in `Response` are `len/4` estimates.
   passes `-c model_reasoning_effort=<effort>`.
 - Claude one-shot requests keep `--model <alias>` when routed to a class alias
   and pass `--effort <effort>` when `Request.Effort` is set.
-- `ollama` speaks `/api/chat`, pings `/api/tags`, and auto-launches the Ollama
+- `ollama` speaks `/api/chat` at the resolved `[ollama].host`, pings
+  `/api/tags`, and auto-launches the Ollama
   app (`open -a Ollama`, then a 20s poll) only on darwin, gated by a stubable
   package `goos` variable. Off-macOS, a down ollama fails fast with a "start it
   manually" `ClassifiedError` instead of waiting 20s; an already-cancelled
@@ -487,11 +492,16 @@ Per-channel caps also carry optional `timeout_minutes` for non-interactive
 subprocess sends; unset claude/codex/agy timeouts default to 10 minutes in app
 wiring. `Brain` configures the planned local ollama routing brain and memory
 embedding model. `Ollama` configures chat/brain model residency with
-`keep_alive` (default `"5m"` even when upgraded files have no `[ollama]`
-section) and startup warming with `preload_models` (default `false`); app
-wiring passes the residency string into leaf packages rather than making them
-depend on config. `Conductor` configures the frontier-brain launcher and MCP
-toolbelt (`host`: claude | codex, default claude, selecting the interactive
+`host` and chat/brain model residency with `keep_alive` (default `"5m"` even
+when upgraded files have no `[ollama]` section), plus startup warming with
+`preload_models` (default `false`). `config.ResolveOllamaHost` is the single
+resolution path: a non-empty TOML `host` wins, then `OLLAMA_HOST` (a
+scheme-less `host:port` gains `http://`), then the built-in loopback default.
+The seeded and idempotently upgraded knob is blank so the environment remains
+effective; `config.EnsureOllamaHost` preserves any existing value. App wiring
+passes the resolved endpoint and residency string into leaf packages rather
+than making them depend on config. `Conductor` configures the frontier-brain
+launcher and MCP toolbelt (`host`: claude | codex, default claude, selecting the interactive
 conductor CLI; `ship_gate`: handshake | tty | off, default handshake, controlling
 ship-risk confirmation for `dispatch(risk=ship)` and `pipeline_run auto|ship`;
 `route_gate`: block | audit | off, default block, controlling the host-hook
@@ -1108,9 +1118,8 @@ automatically.
 **The digest pass** (`runLearnDigest` in `cmd/styx/learn.go`, called by the
 thin production wrapper `runLearn` which wires a real `memory.NewOllamaEmbedder`
 against `a.routing.Brain.EmbedModel` and a `learn.Digester` against
-`a.routing.Brain.Model`, both pointed at `http://localhost:11434` — the same
-literal every other ollama caller in `cmd/styx` uses; there is no shared
-base-URL constant/helper in this codebase). One digest pass is six steps:
+`a.routing.Brain.Model`, both pointed at the resolved
+`a.routing.Ollama.Host`). One digest pass is six steps:
 
 1. **Scorecard** — `learn.Build` over `a.tracker.OutcomesSince(now -
    scorecardWindow)`, same as `--scorecard`.

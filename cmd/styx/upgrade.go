@@ -17,7 +17,7 @@ func cmdUpgrade() error {
 		return err
 	}
 	if !result.Changed() {
-		fmt.Println("routing.toml already up to date (MLX-primary local rules + agy model pin + implement/debug/dead-code/map-impact/cross-repo/PR-drafting verbs + fable tier + conductor host/task cap + watch config present).")
+		fmt.Println("routing.toml already up to date (Ollama host + MLX-primary local rules + agy model pin + implement/debug/dead-code/map-impact/cross-repo/PR-drafting verbs + fable tier + conductor host/task cap + watch config present).")
 		return nil
 	}
 	if result.GeminiRewrites > 0 {
@@ -34,6 +34,9 @@ func cmdUpgrade() error {
 	}
 	if result.FableRestored {
 		fmt.Println("Restored the fable tier (suspension lifted; fable now maps to fable).")
+	}
+	if result.OllamaHostInjected {
+		fmt.Println("Seeded [ollama] host override (blank uses OLLAMA_HOST, then the built-in default).")
 	}
 	if result.TaskCapInjected {
 		fmt.Println("Seeded [conductor] max_background_tasks = 4.")

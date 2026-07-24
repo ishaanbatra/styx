@@ -548,6 +548,44 @@ func EnsureFableTier(content string) (string, bool) {
 	return strings.Replace(content, old, new_, 1), true
 }
 
+// ollamaHostKnob is the seeded endpoint override. Blank preserves the runtime
+// precedence of OLLAMA_HOST followed by the built-in default.
+const ollamaHostKnob = `# Explicit URL wins; leave blank to use OLLAMA_HOST, then the built-in default.
+host = ""`
+
+// EnsureOllamaHost injects the [ollama] host knob when absent. Existing host
+// values, including an intentionally blank value, are preserved. The
+// operation is idempotent and appends a minimal section when none exists.
+func EnsureOllamaHost(content string) (string, bool) {
+	lines := strings.Split(content, "\n")
+	for i, line := range lines {
+		if strings.TrimSpace(line) != "[ollama]" {
+			continue
+		}
+		end := len(lines)
+		for j := i + 1; j < len(lines); j++ {
+			trimmed := strings.TrimSpace(lines[j])
+			if len(trimmed) > 0 && trimmed[0] == '[' {
+				end = j
+				break
+			}
+		}
+		for _, ollamaLine := range lines[i+1 : end] {
+			key, _, found := strings.Cut(strings.TrimSpace(ollamaLine), "=")
+			if found && strings.TrimSpace(key) == "host" {
+				return content, false
+			}
+		}
+		out := make([]string, 0, len(lines)+2)
+		out = append(out, lines[:i+1]...)
+		out = append(out, strings.Split(ollamaHostKnob, "\n")...)
+		out = append(out, lines[i+1:]...)
+		return strings.Join(out, "\n"), true
+	}
+	trimmed := strings.TrimRight(content, "\n")
+	return trimmed + "\n\n# ── Ollama connection ──\n[ollama]\n" + ollamaHostKnob + "\n", true
+}
+
 // conductorTaskCapKnob is the seeded max_background_tasks knob, injected into
 // pre-B1 configs by EnsureConductorTaskCap. Kept identical in spirit to the
 // block in cmd/styx/default_routing.go so seeded and upgraded configs agree.
@@ -737,27 +775,28 @@ func RewriteRoutingGeminiToAgy(content string) (string, int) {
 // Named fields keep callers stable as new idempotent routing migrations are
 // added.
 type UpgradeResult struct {
-	GeminiRewrites    int
-	OllamaRewrites    int
-	MLXRewrites       int
-	ImplementInjected bool
-	FableRestored     bool
-	TaskCapInjected   bool
-	HostInjected      bool
-	WatchInjected     bool
-	DebugInjected     bool
-	DeadCodeInjected  bool
-	MapImpactInjected bool
-	CrossRepoInjected bool
-	PRDraftInjected   bool
-	AgyPinned         bool
+	GeminiRewrites     int
+	OllamaRewrites     int
+	MLXRewrites        int
+	ImplementInjected  bool
+	FableRestored      bool
+	OllamaHostInjected bool
+	TaskCapInjected    bool
+	HostInjected       bool
+	WatchInjected      bool
+	DebugInjected      bool
+	DeadCodeInjected   bool
+	MapImpactInjected  bool
+	CrossRepoInjected  bool
+	PRDraftInjected    bool
+	AgyPinned          bool
 }
 
 // Changed reports whether the routing file was rewritten by any migration.
 func (r UpgradeResult) Changed() bool {
 	return r.GeminiRewrites > 0 || r.OllamaRewrites > 0 || r.MLXRewrites > 0 ||
 		r.ImplementInjected || r.FableRestored ||
-		r.TaskCapInjected || r.HostInjected || r.WatchInjected ||
+		r.OllamaHostInjected || r.TaskCapInjected || r.HostInjected || r.WatchInjected ||
 		r.DebugInjected || r.DeadCodeInjected || r.MapImpactInjected ||
 		r.CrossRepoInjected || r.PRDraftInjected || r.AgyPinned
 }
@@ -766,16 +805,17 @@ func (r UpgradeResult) Changed() bool {
 // replaces the exact seeded qwen2.5-coder:14b primary and fallback elements with 7b,
 // promotes the four exact seeded local PR/grunt rules from Ollama to MLX,
 // injects the `implement` verb rules if missing (v0.3), restores the seeded fable
-// tier mapping (v0.4), seeds the [conductor] max_background_tasks cap (B1) and
-// interactive host, seeds the [watch] section (C5), injects ultraFerdDebug and
+// tier mapping (v0.4), seeds the [ollama] host override, seeds the [conductor]
+// max_background_tasks cap (B1) and interactive host, seeds the [watch] section
+// (C5), injects ultraFerdDebug and
 // dead-code, map-impact, cross-repo, and PR drafting rules, cleans stale budget
 // keys, dedupes fallback arrays,
 // backs up the original to routing.v0.1.toml.bak, and atomically writes the new
 // content.
 // Returns the gemini, seeded-Ollama, and seeded-MLX rewrite counts, whether
-// implement rules were injected, whether the fable tier was restored, whether the
-// conductor task cap and host were injected, whether the [watch] section was
-// injected, whether any debug/read-pathway/PR drafting rules were injected,
+// implement rules were injected, whether the fable tier was restored, whether
+// the Ollama host knob, conductor task cap, conductor host, and [watch] section
+// were injected, whether any debug/read-pathway/PR drafting rules were injected,
 // and whether unpinned agy targets were pinned.
 // Missing-file is not an error.
 func UpgradeRoutingFile(routingPath string) (UpgradeResult, error) {
@@ -791,6 +831,7 @@ func UpgradeRoutingFile(routingPath string) (UpgradeResult, error) {
 	newContent, mlxRewrites := RewriteSeededMLXPrimaries(newContent)
 	newContent, injected := EnsureImplementRules(newContent)
 	newContent, fable := EnsureFableTier(newContent)
+	newContent, ollamaHost := EnsureOllamaHost(newContent)
 	newContent, taskCap := EnsureConductorTaskCap(newContent)
 	newContent, host := EnsureConductorHost(newContent)
 	newContent, watch := EnsureWatchSection(newContent)
@@ -818,7 +859,8 @@ func UpgradeRoutingFile(routingPath string) (UpgradeResult, error) {
 	return UpgradeResult{
 		GeminiRewrites: n, OllamaRewrites: ollamaRewrites, MLXRewrites: mlxRewrites,
 		ImplementInjected: injected, FableRestored: fable,
-		TaskCapInjected: taskCap, HostInjected: host, WatchInjected: watch,
+		OllamaHostInjected: ollamaHost,
+		TaskCapInjected:    taskCap, HostInjected: host, WatchInjected: watch,
 		DebugInjected: debug, DeadCodeInjected: deadCode,
 		MapImpactInjected: mapImpact, CrossRepoInjected: crossRepo,
 		PRDraftInjected: prDraft, AgyPinned: pinned,

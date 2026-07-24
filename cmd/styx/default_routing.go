@@ -19,6 +19,8 @@ ollama.cap_pct           = 0    # local, unlimited
 # Short chat residency leaves memory available for cloud CLI subprocesses.
 # Enable preloading only when faster first responses matter more than idle RAM.
 [ollama]
+# Explicit URL wins; leave blank to use OLLAMA_HOST, then the built-in default.
+host = ""
 keep_alive = "5m"
 preload_models = false
 

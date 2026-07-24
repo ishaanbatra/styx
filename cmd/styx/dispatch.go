@@ -122,7 +122,7 @@ func loadApp() (*app, error) {
 	if rp, perr := paths.RoutingPath(); perr == nil {
 		if cp, perr := paths.ModelsCachePath(); perr == nil {
 			opener := func() (*memory.Store, memory.Embedder, func()) {
-				return globalCorrectionStore(r.Brain.EmbedModel)
+				return globalCorrectionStore(r.Ollama.Host, r.Brain.EmbedModel)
 			}
 			refreshed, rerr := maybeRefreshModels(rp, cp, r.Models.RefreshIntervalHours, time.Now(), opener)
 			if rerr != nil {
@@ -170,7 +170,7 @@ type correctionStoreOpener func() (*memory.Store, memory.Embedder, func())
 // de-pin migration is recorded as a routing-preference memory. Best-effort: any
 // failure yields a nil store (recording is skipped) rather than blocking the
 // refresh, and the embedder is only contacted when there is a change to record.
-func globalCorrectionStore(embedModel string) (*memory.Store, memory.Embedder, func()) {
+func globalCorrectionStore(ollamaHost, embedModel string) (*memory.Store, memory.Embedder, func()) {
 	noop := func() {}
 	memDir, err := paths.MemoryDir()
 	if err != nil {
@@ -183,7 +183,7 @@ func globalCorrectionStore(embedModel string) (*memory.Store, memory.Embedder, f
 	if err != nil {
 		return nil, nil, noop
 	}
-	emb := memory.NewOllamaEmbedder("http://localhost:11434", embedModel)
+	emb := memory.NewOllamaEmbedder(ollamaHost, embedModel)
 	return store, emb, func() { store.Close() }
 }
 
@@ -226,7 +226,7 @@ func defaultChannels(prog *progress.Tracker, r config.Routing) map[string]channe
 		"agy":    a,
 		"gemini": a, // alias for backward-compatible routing rules
 		"mlx":    mlx.New(),
-		"ollama": ollama.New(r.Ollama.KeepAlive),
+		"ollama": ollama.NewWithBaseURL(r.Ollama.Host, r.Ollama.KeepAlive),
 	}
 	timeouts := map[string]int{
 		"claude": r.Budget.Claude.TimeoutMinutes,
@@ -443,6 +443,9 @@ func ensureFirstRun() error {
 		}
 		if result.FableRestored {
 			logStatus("auto-upgraded routing.toml: restored the fable tier (suspension lifted)")
+		}
+		if result.OllamaHostInjected {
+			logStatus("auto-upgraded routing.toml: seeded [ollama] host override (blank uses OLLAMA_HOST, then the built-in default)")
 		}
 		if result.TaskCapInjected {
 			logStatus("auto-upgraded routing.toml: seeded [conductor] max_background_tasks = 4")

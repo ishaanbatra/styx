@@ -706,7 +706,7 @@ func newREPLSession(a *app, repos ...string) (*replSession, func(), error) {
 		return nil, nil, fmt.Errorf("open global memory: %w", err)
 	}
 
-	emb := memory.NewOllamaEmbedder("http://localhost:11434", a.routing.Brain.EmbedModel)
+	emb := memory.NewOllamaEmbedder(a.routing.Ollama.Host, a.routing.Brain.EmbedModel)
 
 	auditDir, err := paths.AuditDir()
 	if err != nil {
@@ -740,7 +740,7 @@ func newREPLSession(a *app, repos ...string) (*replSession, func(), error) {
 	runID := pipeline.NewRunID("repl-" + seed.Name)
 
 	b := &brain.Ollama{
-		BaseURL:             "http://localhost:11434",
+		BaseURL:             a.routing.Ollama.Host,
 		Model:               a.routing.Brain.Model,
 		KeepAlive:           a.routing.Ollama.KeepAlive,
 		ConfidenceThreshold: a.routing.Brain.ConfidenceThreshold,
@@ -808,7 +808,7 @@ func newREPLSession(a *app, repos ...string) (*replSession, func(), error) {
 	// best-effort — a down ollama leaves the note stale, never blocks the REPL.
 	if a.routing.Watch.OllamaEnabled {
 		w := &activity.Watcher{
-			BaseURL:   "http://localhost:11434",
+			BaseURL:   a.routing.Ollama.Host,
 			Model:     s.watchModel(),
 			KeepAlive: a.routing.Ollama.KeepAlive,
 			Board:     s.board,

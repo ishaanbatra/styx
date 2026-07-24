@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/BurntSushi/toml"
@@ -23,8 +24,9 @@ type Routing struct {
 	Tiers     map[string]string `toml:"tiers"`
 }
 
-// OllamaConfig controls local model residency and startup warming.
+// OllamaConfig controls the Ollama endpoint, model residency, and startup warming.
 type OllamaConfig struct {
+	Host          string `toml:"host"`
 	KeepAlive     string `toml:"keep_alive"`
 	PreloadModels bool   `toml:"preload_models"`
 }
@@ -103,9 +105,28 @@ func applyModelsDefaults(r *Routing) {
 }
 
 func applyOllamaDefaults(r *Routing) {
+	r.Ollama.Host = ResolveOllamaHost(r.Ollama.Host)
 	if r.Ollama.KeepAlive == "" {
 		r.Ollama.KeepAlive = "5m"
 	}
+}
+
+// ResolveOllamaHost resolves the Ollama HTTP endpoint once for every caller.
+// An explicit routing.toml value wins over OLLAMA_HOST and the built-in
+// default. OLLAMA_HOST follows the Ollama CLI convention and may omit a URL
+// scheme when it is a bare host:port.
+func ResolveOllamaHost(explicit string) string {
+	if host := strings.TrimSpace(explicit); host != "" {
+		return strings.TrimRight(host, "/")
+	}
+	host := strings.TrimSpace(os.Getenv("OLLAMA_HOST"))
+	if host == "" {
+		return "http://localhost:11434"
+	}
+	if !strings.Contains(host, "://") {
+		host = "http://" + host
+	}
+	return strings.TrimRight(host, "/")
 }
 
 // applyBrainDefaults fills zero-valued brain/tier settings so configs written
