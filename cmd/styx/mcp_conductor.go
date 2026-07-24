@@ -852,9 +852,17 @@ func conductorTools(d *conductorDeps) []mcpserver.Tool {
 						return nil, fmt.Errorf("pipeline auto: %w", err)
 					}
 				case "ship":
-					if err := cmdShip(ctx, d.a, []string{in.Arg}); err != nil {
+					run, err := runShip(ctx, d.a, []string{in.Arg})
+					if err != nil {
 						return nil, fmt.Errorf("pipeline ship: %w", err)
 					}
+					return map[string]any{
+						"pipeline":        in.Pipeline,
+						"done":            true,
+						"pr_url":          run.PRURL,
+						"metadata_errors": append([]string{}, run.MetadataErrors...),
+						"note":            "artifacts under styx/research/, styx/debug/, and styx/plans/; runs ls for pipeline state",
+					}, nil
 				}
 				return map[string]any{"pipeline": in.Pipeline, "done": true,
 					"note": "artifacts under styx/research/, styx/debug/, and styx/plans/; runs ls for pipeline state"}, nil

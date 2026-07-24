@@ -5,7 +5,7 @@ owns:
   - "testdata/**"
   - "eval/**"
   - "e2e/**"
-last_verified: 2026-07-23 # zero-repo REPL guard; 14b hardcode retirement + fallback-element migration
+last_verified: 2026-07-24 # ship surfaces gh PR-creation failures through CLI and MCP metadata
 ---
 
 # Styx Architecture
@@ -1222,7 +1222,9 @@ through the same bounded PR drafter, so test and review checks truthfully
 render as not run; `--no-pr` and `--no-push` skip drafting entirely and stay
 model-free. The resulting title, body, draft flag, and labels flow through
 `execute.Ship`, with the PR URL or a push-skipped/PR-skipped note printed as the
-command result.
+command result. If PR creation was attempted but failed, the pushed branch
+remains a graceful success, but the CLI prints the metadata error and an
+explicit PR-creation-failed result rather than calling it skipped.
 
 `cmd/styx/pr_draft.go` runs `pr.title` and `pr.body` independently through
 `internal/microtask`: primary, at most one lazily resolved fallback, then a
@@ -1445,7 +1447,10 @@ metadata after creation: failures are reported in `MetadataErrors` without
 erasing the created or recovered PR URL. If create reports an existing PR,
 `Ship` recovers its URL with `gh pr view` before applying labels. Both the auto
 pipeline's ship stage and standalone `cmdShip` call this same publication
-boundary; `cmdShip` performs its branch/worktree/ahead preflight first.
+boundary; `cmdShip` performs its branch/worktree/ahead preflight first. A
+failed `gh pr create` still degrades gracefully after the push: recovery with a
+successful `gh pr view` remains silent, while a failed recovery is always
+recorded in `MetadataErrors` rather than swallowed.
 
 ## Attribution (internal/attribution)
 
@@ -1971,9 +1976,12 @@ REPL loop.
   completed research); `review` → `cmdReview(ctx, d.a, nil)`; `intel` →
   `cmdIntel(ctx, d.a, []string{proj.Name})`; `auto` → `cmdAuto(ctx, d.a,
   []string{arg})`; `debug` → `cmdDebug(ctx, d.a, prog, []string{arg})`, then
-  best-effort indexes the newest report; `ship` → `cmdShip(ctx, d.a,
-  []string{arg})`, publishing the cwd branch's committed work through the same
-  validated drafting and execute path as the CLI verb. All six pipeline
+  best-effort indexes the newest report; `ship` → the shared `runShip(ctx, d.a,
+  []string{arg})` helper, publishing the cwd branch's committed work through
+  the same validated drafting and execute path as the CLI verb. The ship
+  result additionally includes `pr_url` (empty when no PR exists) and
+  `metadata_errors` so graceful publication degradation is visible to the MCP
+  caller. All six pipeline
   commands now take the caller's context as their first parameter (CLI paths
   pass `context.Background()`; the REPL
   passes its per-command ctx) — the handler passes its per-call ctx so a
@@ -1997,7 +2005,7 @@ REPL loop.
   `target.Resolve`; `managerForProject` binds an already-resolved project
   for the research/debug indexing step. On success returns `{pipeline, done:
   true, note}` pointing at `styx/research/`, `styx/debug/`, and `styx/plans/` for
-  artifacts.
+  artifacts; the ship result also carries `{pr_url, metadata_errors}`.
 - `rate_dispatch(thread_or_task, ok, note?)` — stamps a rating onto the
   **most recent matching outcome row** (by thread name or background task
   id) via `(*budget.Tracker).RateOutcome`, feeding the future `styx learn`

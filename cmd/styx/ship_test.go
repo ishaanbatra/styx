@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -177,6 +178,73 @@ func TestCmdShipNoPublishFlagsSkipDraftModels(t *testing.T) {
 				t.Fatalf("drafting model called %d time(s)", model.calls)
 			}
 		})
+	}
+}
+
+func TestCmdShipReportsPRCreationFailureAfterPush(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	repo := initShipTestRepo(t, true)
+	shipTestFeatureCommit(t, repo)
+	withShipTestTarget(t, repo)
+
+	bin := t.TempDir()
+	gh := `#!/bin/sh
+if [ "$1 $2" = "pr create" ]; then
+  echo "GitHub outage" >&2
+  exit 1
+fi
+if [ "$1 $2" = "pr view" ]; then
+  exit 2
+fi
+exit 1
+`
+	if err := os.WriteFile(filepath.Join(bin, "gh"), []byte(gh), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	stdoutR, stdoutW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stderrR, stderrW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldStdout, oldStderr := os.Stdout, os.Stderr
+	os.Stdout, os.Stderr = stdoutW, stderrW
+	t.Cleanup(func() {
+		os.Stdout, os.Stderr = oldStdout, oldStderr
+		stdoutR.Close()
+		stderrR.Close()
+		stdoutW.Close()
+		stderrW.Close()
+	})
+
+	if err := cmdShip(context.Background(), &app{}, []string{"publish feature"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := stdoutW.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := stderrW.Close(); err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := io.ReadAll(stdoutR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stderr, err := io.ReadAll(stderrR)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got := string(stdout); !strings.Contains(got, "PR creation FAILED") || strings.Contains(got, "creation skipped") {
+		t.Fatalf("cmdShip() stdout = %q, want explicit PR creation failure", got)
+	}
+	if got := string(stderr); !strings.Contains(got, "PR metadata warning: gh pr create") || !strings.Contains(got, "GitHub outage") {
+		t.Fatalf("cmdShip() stderr = %q, want gh create metadata warning", got)
 	}
 }
 

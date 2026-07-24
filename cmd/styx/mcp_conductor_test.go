@@ -342,7 +342,57 @@ func TestPipelineRunShipHandshake(t *testing.T) {
 		if res["done"] != true || res["pipeline"] != "ship" {
 			t.Fatalf("pipeline_run ship result = %v", res)
 		}
+		if res["pr_url"] != "https://example.test/pr/17" {
+			t.Fatalf("pipeline_run ship pr_url = %v, want created PR URL", res["pr_url"])
+		}
+		metadataErrors, ok := res["metadata_errors"].([]any)
+		if !ok || len(metadataErrors) != 0 {
+			t.Fatalf("pipeline_run ship metadata_errors = %#v, want []", res["metadata_errors"])
+		}
 	})
+}
+
+func TestPipelineRunShipSurfacesPRCreationFailure(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	repo := initShipTestRepo(t, true)
+	shipTestFeatureCommit(t, repo)
+	withShipTestTarget(t, repo)
+
+	binDir := t.TempDir()
+	gh := `#!/bin/sh
+if [ "$1 $2" = "pr create" ]; then
+  echo "GitHub outage" >&2
+  exit 1
+fi
+if [ "$1 $2" = "pr view" ]; then
+  exit 2
+fi
+exit 1
+`
+	if err := os.WriteFile(filepath.Join(binDir, "gh"), []byte(gh), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	d := &conductorDeps{a: &app{}, gate: shipgate.New(shipgate.ModeOff)}
+	res, err := callTool(t, d, "pipeline_run", map[string]any{
+		"pipeline": "ship", "arg": "publish feature",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res["done"] != true || res["pipeline"] != "ship" || res["pr_url"] != "" {
+		t.Fatalf("pipeline_run ship result = %v", res)
+	}
+	metadataErrors, ok := res["metadata_errors"].([]any)
+	if !ok || len(metadataErrors) != 1 {
+		t.Fatalf("pipeline_run ship metadata_errors = %#v, want one error", res["metadata_errors"])
+	}
+	metadataError, ok := metadataErrors[0].(string)
+	if !ok || !strings.Contains(metadataError, "gh pr create") || !strings.Contains(metadataError, "GitHub outage") {
+		t.Fatalf("pipeline_run ship metadata error = %#v, want gh create failure", metadataErrors[0])
+	}
 }
 
 func TestPipelineRunRejectsUnknown(t *testing.T) {
