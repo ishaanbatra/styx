@@ -23,7 +23,7 @@ const mapImpactArtifactDir = "styx/map-impact"
 
 // cmdMapImpact runs one repository impact sweep and one bounded Codex
 // spot-check over the dependency edges claimed by agy.
-func cmdMapImpact(ctx context.Context, a *app, prog *progress.Tracker, args []string) error {
+func cmdMapImpact(ctx context.Context, a *app, prog *progress.Tracker, args []string) (retErr error) {
 	if prog == nil {
 		prog = a.progress
 	}
@@ -40,6 +40,32 @@ func cmdMapImpact(ctx context.Context, a *app, prog *progress.Tracker, args []st
 	}
 
 	sigs := signals.Extract("map-impact", args, proj)
+	projectID := config.ProjectID(proj.Path)
+	start := time.Now()
+	var sweeper *readPathwayChannelAdapter
+	var reviewer *readPathwayChannelAdapter
+	defer func() {
+		tokensIn, tokensOut := 0, 0
+		if sweeper != nil {
+			tokensIn += sweeper.response.EstTokensIn
+			tokensOut += sweeper.response.EstTokensOut
+		}
+		if reviewer != nil {
+			tokensIn += reviewer.response.EstTokensIn
+			tokensOut += reviewer.response.EstTokensOut
+		}
+		if a.tracker != nil {
+			if err := a.tracker.RecordOutcome(context.WithoutCancel(ctx), budget.Outcome{
+				Project: projectID, CLI: mapimpact.PipelineName,
+				Signals: strings.Join(sigs, ","), Risk: "read",
+				DurationS: time.Since(start).Seconds(), TokensIn: tokensIn, TokensOut: tokensOut,
+				ErrorKind: outcomeErrKind(retErr),
+			}); err != nil {
+				logStatus("record %s outcome failed: %v", mapimpact.PipelineName, err)
+			}
+		}
+	}()
+
 	dec, err := a.router.Route(ctx, router.Request{Verb: "map-impact", Args: []string{input.Value}, Signals: sigs})
 	if err != nil {
 		return fmt.Errorf("route map-impact: %w", err)
@@ -55,10 +81,8 @@ func cmdMapImpact(ctx context.Context, a *app, prog *progress.Tracker, args []st
 		logStatus("map-impact sweep degraded to %s: %s", debugDecisionLabel(dec), dec.Reason)
 	}
 
-	projectID := config.ProjectID(proj.Path)
 	runID := pipeline.NewRunID("map-impact-" + input.Value)
-	sweeper := newReadPathwayChannelAdapter(a, rawChannel(sweepChannel), dec.Channel, dec.Model, dec.Effort, "map-impact", projectID, runID, proj.Path)
-	var reviewer *readPathwayChannelAdapter
+	sweeper = newReadPathwayChannelAdapter(a, rawChannel(sweepChannel), dec.Channel, dec.Model, dec.Effort, "map-impact", projectID, runID, proj.Path)
 	if codexChannel, ok := a.channels["codex"]; ok {
 		reviewer = newReadPathwayChannelAdapter(a, rawChannel(codexChannel), "codex", "", "", "map-impact.review.codex", projectID, runID, proj.Path)
 	}
@@ -66,7 +90,6 @@ func cmdMapImpact(ctx context.Context, a *app, prog *progress.Tracker, args []st
 	// Agy has no read-only mode. Keep the guard immediately around its sweep;
 	// Codex runs only after AfterSweep has compared the working tree.
 	preTree, treeErr := gitTreeState(ctx, proj.Path)
-	start := time.Now()
 	rep, err := mapimpact.Run(ctx, mapimpact.Options{
 		Input:        input,
 		Sweeper:      sweeper,
@@ -105,19 +128,6 @@ func cmdMapImpact(ctx context.Context, a *app, prog *progress.Tracker, args []st
 	rel, _ := filepath.Rel(proj.Path, out)
 	logStatus("✓ map-impact report saved: %s", rel)
 	logStatus("  Dependency edges: valid=%d warnings=%d reviewed=%d", len(rep.Findings), len(rep.Warnings), rep.ReviewedCount)
-
-	tokensIn, tokensOut := sweeper.response.EstTokensIn, sweeper.response.EstTokensOut
-	if reviewer != nil {
-		tokensIn += reviewer.response.EstTokensIn
-		tokensOut += reviewer.response.EstTokensOut
-	}
-	if a.tracker != nil {
-		_ = a.tracker.RecordOutcome(ctx, budget.Outcome{
-			Project: projectID, CLI: mapimpact.PipelineName,
-			Signals: strings.Join(sigs, ","), Risk: "read",
-			DurationS: time.Since(start).Seconds(), TokensIn: tokensIn, TokensOut: tokensOut,
-		})
-	}
 	return nil
 }
 

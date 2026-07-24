@@ -51,12 +51,14 @@ func (a *readPathwayChannelAdapter) Send(ctx context.Context, prompt string) (st
 	})
 	a.response = resp
 	if a.tracker != nil {
-		_ = a.tracker.Record(ctx, budget.Event{
+		if err := a.tracker.Record(ctx, budget.Event{
 			Channel: a.channelName, Verb: a.role, Model: a.model,
 			TokensIn: resp.EstTokensIn, TokensOut: resp.EstTokensOut,
 			Success: err == nil, ErrorKind: errorKindOf(err),
 			Project: a.projectID, RunID: a.runID,
-		})
+		}); err != nil {
+			logStatus("record %s usage failed: %v", a.role, err)
+		}
 	}
 	return resp.Text, err
 }

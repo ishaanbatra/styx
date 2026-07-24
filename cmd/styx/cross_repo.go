@@ -29,7 +29,7 @@ type crossRepoInput struct {
 
 // cmdCrossRepo analyzes producer/consumer links across the active repository
 // and one or more explicitly named repository roots.
-func cmdCrossRepo(ctx context.Context, a *app, prog *progress.Tracker, args []string) error {
+func cmdCrossRepo(ctx context.Context, a *app, prog *progress.Tracker, args []string) (retErr error) {
 	if prog == nil {
 		prog = a.progress
 	}
@@ -46,6 +46,32 @@ func cmdCrossRepo(ctx context.Context, a *app, prog *progress.Tracker, args []st
 	}
 
 	sigs := signals.Extract("cross-repo", args, proj)
+	projectID := config.ProjectID(input.Roots[0])
+	start := time.Now()
+	var sweeper *readPathwayChannelAdapter
+	var reviewer *readPathwayChannelAdapter
+	defer func() {
+		tokensIn, tokensOut := 0, 0
+		if sweeper != nil {
+			tokensIn += sweeper.response.EstTokensIn
+			tokensOut += sweeper.response.EstTokensOut
+		}
+		if reviewer != nil {
+			tokensIn += reviewer.response.EstTokensIn
+			tokensOut += reviewer.response.EstTokensOut
+		}
+		if a.tracker != nil {
+			if err := a.tracker.RecordOutcome(context.WithoutCancel(ctx), budget.Outcome{
+				Project: projectID, CLI: crossrepo.PipelineName,
+				Signals: strings.Join(sigs, ","), Risk: "read",
+				DurationS: time.Since(start).Seconds(), TokensIn: tokensIn, TokensOut: tokensOut,
+				ErrorKind: outcomeErrKind(retErr),
+			}); err != nil {
+				logStatus("record %s outcome failed: %v", crossrepo.PipelineName, err)
+			}
+		}
+	}()
+
 	dec, err := a.router.Route(ctx, router.Request{Verb: "cross-repo", Args: args, Signals: sigs})
 	if err != nil {
 		return fmt.Errorf("route cross-repo: %w", err)
@@ -66,19 +92,16 @@ func cmdCrossRepo(ctx context.Context, a *app, prog *progress.Tracker, args []st
 		return fmt.Errorf("snapshot every cross-repo tree before sweep: %w", err)
 	}
 	extraRoots := append([]string(nil), input.Roots[1:]...)
-	projectID := config.ProjectID(input.Roots[0])
 	runSeed := input.Question
 	if runSeed == "" {
 		runSeed = strings.Join(input.Roots[1:], "-")
 	}
 	runID := pipeline.NewRunID("cross-repo-" + runSeed)
-	sweeper := newReadPathwayChannelAdapter(a, rawChannel(sweepChannel), dec.Channel, dec.Model, dec.Effort, "cross-repo", projectID, runID, input.Roots[0]).withExtraRoots(extraRoots)
-	var reviewer *readPathwayChannelAdapter
+	sweeper = newReadPathwayChannelAdapter(a, rawChannel(sweepChannel), dec.Channel, dec.Model, dec.Effort, "cross-repo", projectID, runID, input.Roots[0]).withExtraRoots(extraRoots)
 	if codexChannel, ok := a.channels["codex"]; ok {
 		reviewer = newReadPathwayChannelAdapter(a, rawChannel(codexChannel), "codex", "", "", "cross-repo.review.codex", projectID, runID, input.Roots[0]).withExtraRoots(extraRoots)
 	}
 
-	start := time.Now()
 	rep, runErr := crossrepo.Run(ctx, crossrepo.Options{
 		Roots:        input.Roots,
 		Question:     input.Question,
@@ -116,18 +139,6 @@ func cmdCrossRepo(ctx context.Context, a *app, prog *progress.Tracker, args []st
 	}
 	rel, _ := filepath.Rel(input.Roots[0], out)
 
-	tokensIn, tokensOut := sweeper.response.EstTokensIn, sweeper.response.EstTokensOut
-	if reviewer != nil {
-		tokensIn += reviewer.response.EstTokensIn
-		tokensOut += reviewer.response.EstTokensOut
-	}
-	if a.tracker != nil {
-		_ = a.tracker.RecordOutcome(ctx, budget.Outcome{
-			Project: projectID, CLI: crossrepo.PipelineName,
-			Signals: strings.Join(sigs, ","), Risk: "read",
-			DurationS: time.Since(start).Seconds(), TokensIn: tokensIn, TokensOut: tokensOut,
-		})
-	}
 	if runErr != nil {
 		logStatus("⚠⚠⚠ CROSS-REPO SAFETY ABORT: %v", runErr)
 		for _, change := range rep.TreeChanges {

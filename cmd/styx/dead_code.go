@@ -23,7 +23,7 @@ const deadCodeArtifactDir = "styx/dead-code"
 
 // cmdDeadCode runs one repository sweep, deterministic reference verification,
 // and one Codex spot-check over a bounded sample of confirmed findings.
-func cmdDeadCode(ctx context.Context, a *app, prog *progress.Tracker, args []string) error {
+func cmdDeadCode(ctx context.Context, a *app, prog *progress.Tracker, args []string) (retErr error) {
 	if prog == nil {
 		prog = a.progress
 	}
@@ -40,6 +40,32 @@ func cmdDeadCode(ctx context.Context, a *app, prog *progress.Tracker, args []str
 	}
 
 	sigs := signals.Extract("dead-code", args, proj)
+	projectID := config.ProjectID(proj.Path)
+	start := time.Now()
+	var sweeper *deadCodeChannelAdapter
+	var reviewer *deadCodeChannelAdapter
+	defer func() {
+		tokensIn, tokensOut := 0, 0
+		if sweeper != nil {
+			tokensIn += sweeper.response.EstTokensIn
+			tokensOut += sweeper.response.EstTokensOut
+		}
+		if reviewer != nil {
+			tokensIn += reviewer.response.EstTokensIn
+			tokensOut += reviewer.response.EstTokensOut
+		}
+		if a.tracker != nil {
+			if err := a.tracker.RecordOutcome(context.WithoutCancel(ctx), budget.Outcome{
+				Project: projectID, CLI: deadcode.PipelineName,
+				Signals: strings.Join(sigs, ","), Risk: "read",
+				DurationS: time.Since(start).Seconds(), TokensIn: tokensIn, TokensOut: tokensOut,
+				ErrorKind: outcomeErrKind(retErr),
+			}); err != nil {
+				logStatus("record %s outcome failed: %v", deadcode.PipelineName, err)
+			}
+		}
+	}()
+
 	dec, err := a.router.Route(ctx, router.Request{Verb: "dead-code", Args: []string{targetLabel}, Signals: sigs})
 	if err != nil {
 		return fmt.Errorf("route dead-code: %w", err)
@@ -55,10 +81,8 @@ func cmdDeadCode(ctx context.Context, a *app, prog *progress.Tracker, args []str
 		logStatus("dead-code sweep degraded to %s: %s", debugDecisionLabel(dec), dec.Reason)
 	}
 
-	projectID := config.ProjectID(proj.Path)
 	runID := pipeline.NewRunID("dead-code-" + targetLabel)
-	sweeper := newDeadCodeChannelAdapter(a, rawChannel(sweepChannel), dec.Channel, dec.Model, dec.Effort, "dead-code", projectID, runID, proj.Path)
-	var reviewer *deadCodeChannelAdapter
+	sweeper = newDeadCodeChannelAdapter(a, rawChannel(sweepChannel), dec.Channel, dec.Model, dec.Effort, "dead-code", projectID, runID, proj.Path)
 	if codexChannel, ok := a.channels["codex"]; ok {
 		reviewer = newDeadCodeChannelAdapter(a, rawChannel(codexChannel), "codex", "", "", "dead-code.review.codex", projectID, runID, proj.Path)
 	}
@@ -66,7 +90,6 @@ func cmdDeadCode(ctx context.Context, a *app, prog *progress.Tracker, args []str
 	// Agy has no read-only mode. Keep the guard immediately around the sweep;
 	// the deterministic scan and Codex request happen only after AfterSweep.
 	preTree, treeErr := gitTreeState(ctx, proj.Path)
-	start := time.Now()
 	rep, err := deadcode.Run(ctx, deadcode.Options{
 		Input: deadcode.Input{
 			Target:      targetLabel,
@@ -110,19 +133,6 @@ func cmdDeadCode(ctx context.Context, a *app, prog *progress.Tracker, args []str
 	confirmed, refuted := deadCodeCounts(rep.Findings)
 	logStatus("✓ dead-code report saved: %s", rel)
 	logStatus("  Deterministic verification: confirmed=%d refuted=%d warnings=%d", confirmed, refuted, len(rep.Warnings))
-
-	tokensIn, tokensOut := sweeper.response.EstTokensIn, sweeper.response.EstTokensOut
-	if reviewer != nil {
-		tokensIn += reviewer.response.EstTokensIn
-		tokensOut += reviewer.response.EstTokensOut
-	}
-	if a.tracker != nil {
-		_ = a.tracker.RecordOutcome(ctx, budget.Outcome{
-			Project: projectID, CLI: deadcode.PipelineName,
-			Signals: strings.Join(sigs, ","), Risk: "read",
-			DurationS: time.Since(start).Seconds(), TokensIn: tokensIn, TokensOut: tokensOut,
-		})
-	}
 	return nil
 }
 

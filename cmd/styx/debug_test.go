@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/ishaanbatra/styx/internal/budget"
 	"github.com/ishaanbatra/styx/internal/channel"
@@ -21,6 +22,7 @@ import (
 type debugTestChannel struct {
 	name     string
 	response string
+	sendErr  error
 
 	mu       sync.Mutex
 	requests []channel.Request
@@ -36,7 +38,7 @@ func (c *debugTestChannel) Send(_ context.Context, req channel.Request) (channel
 	c.mu.Lock()
 	c.requests = append(c.requests, req)
 	c.mu.Unlock()
-	return channel.Response{Text: c.response, EstTokensIn: 11, EstTokensOut: 7}, nil
+	return channel.Response{Text: c.response, EstTokensIn: 11, EstTokensOut: 7}, c.sendErr
 }
 
 func (c *debugTestChannel) BudgetState(context.Context) (channel.Budget, error) {
@@ -47,6 +49,18 @@ func (c *debugTestChannel) snapshot() []channel.Request {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return append([]channel.Request(nil), c.requests...)
+}
+
+func latestTestOutcome(t *testing.T, tracker *budget.Tracker) budget.Outcome {
+	t.Helper()
+	outcomes, err := tracker.OutcomesSince(context.Background(), time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(outcomes) != 1 {
+		t.Fatalf("outcomes = %d, want 1: %+v", len(outcomes), outcomes)
+	}
+	return outcomes[0]
 }
 
 type fixedDebugBudget struct{ used float64 }
@@ -250,6 +264,20 @@ func TestCmdDebugWritesArtifactsAndRecordsRoleUsage(t *testing.T) {
 	if strings.Join(verbs, ",") != "debug.sweep,debug.review.codex,debug.review.claude" &&
 		strings.Join(verbs, ",") != "debug.sweep,debug.review.claude,debug.review.codex" {
 		t.Fatalf("recorded debug verbs = %v", verbs)
+	}
+}
+
+func TestCmdDebugRecordsFailedOutcome(t *testing.T) {
+	fx := newDebugCommandFixture(t)
+	fx.sweep.sendErr = &channel.ClassifiedError{Kind: channel.ErrKindTimeout, Err: context.DeadlineExceeded}
+
+	err := cmdDebug(context.Background(), fx.a, progress.Quiet(), []string{"cache panics"})
+	if err == nil || !strings.Contains(err.Error(), "run ultraFerdDebug") {
+		t.Fatalf("error = %v, want failed debug run", err)
+	}
+	outcome := latestTestOutcome(t, fx.a.tracker)
+	if outcome.CLI != "ultraFerdDebug" || outcome.ErrorKind != "timeout" {
+		t.Fatalf("failed outcome = %+v", outcome)
 	}
 }
 

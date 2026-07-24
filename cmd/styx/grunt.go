@@ -78,7 +78,7 @@ func sendWithFallback(a *app, ctx context.Context, projectID string, req router.
 			}
 			cr.Model = target.Model
 			resp, err := ch.Send(ctx, cr)
-			_ = a.tracker.Record(ctx, budget.Event{
+			if recordErr := a.tracker.Record(ctx, budget.Event{
 				Channel:   target.Channel,
 				Verb:      req.Verb,
 				TokensIn:  resp.EstTokensIn,
@@ -87,7 +87,9 @@ func sendWithFallback(a *app, ctx context.Context, projectID string, req router.
 				ErrorKind: errorKindOf(err),
 				Project:   projectID,
 				RunID:     runID,
-			})
+			}); recordErr != nil {
+				logStatus("record %s usage failed: %v", req.Verb, recordErr)
+			}
 			if err == nil {
 				return resp, target, nil
 			}

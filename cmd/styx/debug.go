@@ -31,7 +31,7 @@ type debugCLIArgs struct {
 
 // cmdDebug runs ultraFerdDebug: a read-only repository sweep followed by
 // scaled independent review and a deterministic verdict.
-func cmdDebug(ctx context.Context, a *app, prog *progress.Tracker, args []string) error {
+func cmdDebug(ctx context.Context, a *app, prog *progress.Tracker, args []string) (retErr error) {
 	parsed, err := parseDebugArgs(args)
 	if err != nil {
 		return err
@@ -66,6 +66,30 @@ func cmdDebug(ctx context.Context, a *app, prog *progress.Tracker, args []string
 	projectID := config.ProjectID(proj.Path)
 
 	var sweepAdapter *debugChannelAdapter
+	var codexAdapter *debugChannelAdapter
+	var claudeAdapter *debugChannelAdapter
+	var codexName string
+	start := time.Now()
+	defer func() {
+		tokensIn, tokensOut := 0, 0
+		for _, adapter := range []*debugChannelAdapter{sweepAdapter, codexAdapter, claudeAdapter} {
+			if adapter != nil {
+				tokensIn += adapter.response.EstTokensIn
+				tokensOut += adapter.response.EstTokensOut
+			}
+		}
+		if a.tracker != nil {
+			if err := a.tracker.RecordOutcome(context.WithoutCancel(ctx), budget.Outcome{
+				Project: projectID, CLI: ferddebug.PipelineName,
+				Signals: strings.Join(sigs, ","), Risk: "read",
+				DurationS: time.Since(start).Seconds(), TokensIn: tokensIn, TokensOut: tokensOut,
+				ErrorKind: outcomeErrKind(retErr),
+			}); err != nil {
+				logStatus("record %s outcome failed: %v", ferddebug.PipelineName, err)
+			}
+		}
+	}()
+
 	sweepName := "review-only"
 	if presetBrief == "" {
 		dec, err := a.router.Route(ctx, router.Request{Verb: "debug.sweep", Args: []string{parsed.bug}, Signals: sigs})
@@ -88,11 +112,10 @@ func cmdDebug(ctx context.Context, a *app, prog *progress.Tracker, args []string
 		}
 	}
 
-	codexAdapter, codexName, err := routeDebugReviewer(ctx, a, "debug.review.codex", parsed.bug, sigs, projectID, runID)
+	codexAdapter, codexName, err = routeDebugReviewer(ctx, a, "debug.review.codex", parsed.bug, sigs, projectID, runID)
 	if err != nil {
 		return err
 	}
-	var claudeAdapter *debugChannelAdapter
 	claudeName := ""
 	if len(parsed.logPaths) == 0 {
 		claudeAdapter, claudeName, err = routeDebugReviewer(ctx, a, "debug.review.claude", parsed.bug, sigs, projectID, runID)
@@ -119,7 +142,6 @@ func cmdDebug(ctx context.Context, a *app, prog *progress.Tracker, args []string
 	// PersistBrief, which Run calls between sweep and reviews).
 	preTree, treeErr := gitTreeState(ctx, proj.Path)
 	var sweepDirtied []string
-	start := time.Now()
 	rep, err := ferddebug.Run(ctx, ferddebug.Options{
 		Input:         input,
 		Sweeper:       sweepAdapter,
@@ -166,21 +188,6 @@ func cmdDebug(ctx context.Context, a *app, prog *progress.Tracker, args []string
 	rel, _ := filepath.Rel(proj.Path, out)
 	logStatus("✓ %s report saved: %s", ferddebug.PipelineName, rel)
 	logStatus("  Verdict: %s confidence; confirmed=%t", rep.Verdict.Confidence, rep.Verdict.Confirmed)
-
-	var tokensIn, tokensOut int
-	for _, adapter := range []*debugChannelAdapter{sweepAdapter, codexAdapter, claudeAdapter} {
-		if adapter != nil {
-			tokensIn += adapter.response.EstTokensIn
-			tokensOut += adapter.response.EstTokensOut
-		}
-	}
-	if a.tracker != nil {
-		_ = a.tracker.RecordOutcome(ctx, budget.Outcome{
-			Project: projectID, CLI: ferddebug.PipelineName,
-			Signals: strings.Join(sigs, ","), Risk: "read",
-			DurationS: time.Since(start).Seconds(), TokensIn: tokensIn, TokensOut: tokensOut,
-		})
-	}
 	return nil
 }
 
@@ -244,12 +251,14 @@ func (a *debugChannelAdapter) Send(ctx context.Context, prompt string) (string, 
 	})
 	a.response = resp
 	if a.tracker != nil {
-		_ = a.tracker.Record(ctx, budget.Event{
+		if err := a.tracker.Record(ctx, budget.Event{
 			Channel: a.channelName, Verb: a.role, Model: a.model,
 			TokensIn: resp.EstTokensIn, TokensOut: resp.EstTokensOut,
 			Success: err == nil, ErrorKind: errorKindOf(err),
 			Project: a.projectID, RunID: a.runID,
-		})
+		}); err != nil {
+			logStatus("record %s usage failed: %v", a.role, err)
+		}
 	}
 	return resp.Text, err
 }

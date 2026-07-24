@@ -5,7 +5,7 @@ owns:
   - "testdata/**"
   - "eval/**"
   - "e2e/**"
-last_verified: 2026-07-24 # one-shot fallback hops recheck budget and circuit availability
+last_verified: 2026-07-24 # tracker write failures are visible; failed verb runs record outcomes
 ---
 
 # Styx Architecture
@@ -164,7 +164,8 @@ Shared pieces:
   `sendWithFallback` records each attempt in the budget DB with a classified
   error kind, then resolves the next fallback lazily through
   `Router.NextAvailableFallback` so every hop rechecks budget caps and the
-  circuit breaker.
+  circuit breaker. A failed budget write is narrated without changing the
+  channel result.
 - `doctor.go` — `cmdDoctor` runs model refresh/de-pin migration, preflights
   local CLIs against the brain capability cards, reports whether each CLI runs
   with native resume or styx-maintained continuity, checks distinct configured
@@ -810,7 +811,10 @@ exposes `exec`, `resume`, `--json`, `--sandbox`, `--model`, and `--add-dir`).
 creates the thread on first use, seeds fresh/restarted sessions with a project
 role line or last distillation, runs the turn, records real token usage and the
 routed model to the budget log under verb `thread`, maintains rolling summaries
-for plain adapters, and saves the thread store. `Manager.Board *activity.Board`
+for plain adapters, and saves the thread store. Budget-record failures are sent
+to the nil-safe `Manager.Logf` hook; the REPL and conductor wire it to their
+status logger, while callers that omit it retain best-effort behavior.
+`Manager.Board *activity.Board`
 (nil ok) is threaded into the per-dispatch `Runner` as `Board: m.Board, Label:
 BoardLabel(m.ProjectID, name)` so every turn's events land on the shared
 liveness board regardless of whether the caller passed an `onEvent` callback.
@@ -883,7 +887,13 @@ self-improvement digest (`styx learn`, B1 async-dispatch spec). Its schema
 `risk`, `duration_s`, `tokens_in`, `tokens_out`, `error_kind`, `background`,
 `rating`, `note`) records one dispatch-completion row per call, independent
 of the token-counting `usage` table. `RecordOutcome(ctx, Outcome)` appends a
-row. `RateOutcome(ctx, ref, ok, note)` is the single sanctioned mutation: it
+row. The debug, dead-code, map-impact, and cross-repo command pipelines append
+exactly one row after their inputs resolve, including routing blocks, missing
+channels, send failures, safety aborts, and report-write failures. Their
+failure rows carry the classified error kind and use a non-cancelable derivative
+of the run context so a killed or timed-out run can still reach the ledger.
+Tracker-write errors at command send/outcome sites are narrated and remain
+non-fatal. `RateOutcome(ctx, ref, ok, note)` is the single sanctioned mutation: it
 stamps `rating`/`note` onto the most-recent row whose `thread` or `task_id`
 matches `ref` (`ORDER BY id DESC LIMIT 1`), erroring loudly on no match —
 callers rate by handle, not by row id, and get last-dispatch semantics for
@@ -1311,7 +1321,7 @@ the report instead of discarding the sweep. Go code computes the verdict
 without another model call: any BLOCKING finding makes it low-confidence and
 unconfirmed; IMPORTANT-only findings make it medium; clean required reviews
 make it high. Each invoked role records a correlated `budget.Event`, and the
-completed run records a read-risk outcome.
+command records one read-risk outcome on success or failure.
 
 The final `# ultraFerdDebug report` contains the mode, input log paths when
 applicable, the brief, the required raw review(s), and the deterministic
@@ -1360,7 +1370,8 @@ The final report includes warnings, tree-guard results, every deterministic
 status/reference, the Codex response or failure, and raw agy JSON. It is written
 atomically through `brief.WriteReport` under `styx/dead-code/`. Sweep and review
 calls share a run id in budget usage, and completion records a read-risk
-outcome. The pathway has no pipeline lock or resumable state.
+outcome on success or failure. The pathway has no pipeline lock or resumable
+state.
 
 `internal/modeljson.Candidates` is the shared defensive recovery seam used by
 dead-code, map-impact, and cross-repo for strict, fenced, or embedded model
@@ -1400,8 +1411,8 @@ no valid edges skips the review.
 The final report records the classified input, parser/tree warnings, every
 structured edge, the bounded Codex review, and raw agy JSON. `brief.WriteReport`
 writes it atomically under `styx/map-impact/`. Sweep and review share a run id,
-completion records a read-risk outcome, and the pathway has no pipeline lock or
-resumable state.
+completion records a read-risk outcome on success or failure, and the pathway
+has no pipeline lock or resumable state.
 
 ## Cross-repository links (internal/crossrepo, cmd/styx/cross_repo.go)
 
@@ -1433,7 +1444,7 @@ spot-checks the first five producer/consumer links. The final report includes
 all roots, parser warnings, canonical JSON findings, the Codex result or error,
 and raw agy output; `brief.WriteReport` writes it atomically under
 `styx/cross-repo/`. Sweep and review share one run id and the completed command
-records a read-risk outcome.
+records a read-risk outcome on success or failure.
 
 ## Execute (internal/execute)
 

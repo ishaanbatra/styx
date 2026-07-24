@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -102,6 +103,30 @@ func TestDispatchRecordsRealUsage(t *testing.T) {
 	if n != 1 {
 		t.Errorf("sonnet budget rows = %d, want 1", n)
 	}
+}
+
+func TestManagerRecordNarratesTrackerFailure(t *testing.T) {
+	tracker, err := budget.New(filepath.Join(t.TempDir(), "usage.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tracker.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var logged string
+	m := &Manager{
+		Budget: tracker,
+		Logf: func(format string, args ...any) {
+			logged = fmt.Sprintf(format, args...)
+		},
+	}
+	m.record(context.Background(), DispatchSpec{CLI: "codex"}, TurnResult{}, nil)
+	if !strings.Contains(logged, "record thread usage (codex) failed") {
+		t.Fatalf("log = %q", logged)
+	}
+
+	m.Logf = nil
+	m.record(context.Background(), DispatchSpec{CLI: "codex"}, TurnResult{}, nil)
 }
 
 // TestDispatchMarksBoardDone proves Manager.Dispatch marks the board's agent

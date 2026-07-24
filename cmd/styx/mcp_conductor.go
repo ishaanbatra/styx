@@ -366,8 +366,8 @@ func dispatchSignals(message string) string {
 	return strings.Join(signals.Extract("dispatch", []string{message}, config.Project{}), ",")
 }
 
-// outcomeErrKind classifies a dispatch error for the outcome row: the
-// channel's classified kind when available, else "other". "" on success.
+// outcomeErrKind classifies a completed command's error for the outcome row:
+// the channel's classified kind when available, else "other". "" on success.
 func outcomeErrKind(err error) string {
 	if err == nil {
 		return ""
@@ -470,6 +470,7 @@ func (d *conductorDeps) managerForProject(p project.Project) (*managed, error) {
 		ThresholdPct: d.a.routing.Brain.ContextThresholdPct,
 		DistillModel: d.a.routing.Tiers["haiku"],
 		Timeout:      timeout,
+		Logf:         logStatus,
 		Board:        d.board,
 	}}
 	d.managers[p.ID] = m

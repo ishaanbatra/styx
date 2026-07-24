@@ -156,6 +156,7 @@ func (s *replSession) bind(p config.Project) (*boundProject, error) {
 		ThresholdPct: s.thresholdPct,
 		DistillModel: s.distillModel,
 		Timeout:      s.timeout,
+		Logf:         logStatus,
 		Board:        s.board,
 	}
 	mgr.OnCompact = func(name string) { s.println("↻ " + name + " thread compacted") }
