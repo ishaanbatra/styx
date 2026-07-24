@@ -5,7 +5,7 @@ owns:
   - "testdata/**"
   - "eval/**"
   - "e2e/**"
-last_verified: 2026-07-24 # pipeline_run emits MCP progress heartbeats during long pipelines
+last_verified: 2026-07-24 # one-shot fallback hops recheck budget and circuit availability
 ---
 
 # Styx Architecture
@@ -161,8 +161,10 @@ Shared pieces:
   interpolation or `sudo`. Routing migrations remain owned exclusively by
   `config.UpgradeRoutingFile` and run afterward unchanged.
 - `grunt.go` — `cmdOneShot` serves grunt/think/explain/summarize/critique;
-  `sendWithFallback` walks the Decision's fallback chain, recording each
-  attempt in the budget DB with a classified error kind.
+  `sendWithFallback` records each attempt in the budget DB with a classified
+  error kind, then resolves the next fallback lazily through
+  `Router.NextAvailableFallback` so every hop rechecks budget caps and the
+  circuit breaker.
 - `doctor.go` — `cmdDoctor` runs model refresh/de-pin migration, preflights
   local CLIs against the brain capability cards, reports whether each CLI runs
   with native resume or styx-maintained continuity, checks distinct configured
@@ -459,8 +461,9 @@ with Codex fallback before the ordinary
 Complex goal language, deterministic risk flags, or diffs over 50 files /
 2,000 changed lines raise the drafting floor. Both seeded `grunt` rules use
 the same MLX primary with an Ollama 7B fallback. This is runtime-safe when MLX
-is absent: `sendWithFallback` advances on any `Send` error for grunt, while
-the PR microtask ladder advances to its lazily resolved Ollama fallback.
+is absent: `sendWithFallback` advances on any `Send` error for grunt and
+re-resolves each hop against live budget and circuit state, while the PR
+microtask ladder advances to its lazily resolved Ollama fallback.
 `EnsurePRDraftRules` independently appends either missing rule group and
 preserves customized routes. `RewriteSeededMLXPrimaries` promotes only the
 four exact prior Ollama-primary seeded shapes, removes their obsolete burn-in
