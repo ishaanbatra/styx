@@ -5,7 +5,7 @@ owns:
   - "testdata/**"
   - "eval/**"
   - "e2e/**"
-last_verified: 2026-07-24 # onboarding, PR drafting, and shipgate hardening verified
+last_verified: 2026-07-25 # research convergence repair verified
 ---
 
 # Styx Architecture
@@ -1277,9 +1277,15 @@ task reference.
 ## Research (internal/research, internal/brief)
 
 Convergence loop: drafter (agy) drafts, critic (codex) critiques as structured
-`Critique{Blocking, Important, Nits}`, loop revises until converged (no
-blocking/important), oscillation detected by draft-hash comparison, max 6
-rounds. The command routes drafter and critic separately and passes each
+`Critique{Blocking, Important, Nits}`. Only BLOCKING findings gate convergence;
+IMPORTANT findings and nits remain quality signals. The loop also converges when
+the critic repeats the same normalized blocking objections for two consecutive
+rounds, detects draft oscillation by hash comparison, and caps at 6 graded
+drafts without generating an ungraded final revision. Empty, too-short, or
+collapsed revisions retry once, then retain the prior work and end early. Every
+exit selects the graded draft with the fewest blocking findings (then fewest
+important findings, then latest), and the rendered brief preserves unresolved
+critic dissent. The command routes drafter and critic separately and passes each
 decision's model and optional effort through `channel.Request`. `Parse` accepts
 strict JSON, embedded JSON, or keyword sections, and falls back to treating
 garbage as one IMPORTANT finding (never silently converges); parse fallback

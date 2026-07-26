@@ -131,27 +131,66 @@ n/a`,
 	}
 }
 
-func TestParse_EmptyConverged(t *testing.T) {
-	raw := `{"blocking":[],"important":[],"nits":[]}`
-	c, err := Parse(raw)
-	if err != nil {
-		t.Fatal(err)
+func TestConverged(t *testing.T) {
+	tests := []struct {
+		name      string
+		blocking  []string
+		important []string
+		nits      []string
+		want      bool
+	}{
+		{name: "empty", want: true},
+		{name: "important only", important: []string{"weak evidence"}, want: true},
+		{name: "nits only", nits: []string{"typo"}, want: true},
+		{name: "important and nits", important: []string{"weak evidence"}, nits: []string{"typo"}, want: true},
+		{name: "blocking", blocking: []string{"wrong fact"}, want: false},
 	}
-	if c.Converged() != true {
-		t.Errorf("empty blocking+important should converge, got false")
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := Critique{Blocking: tt.blocking, Important: tt.important, Nits: tt.nits}
+			if got := c.Converged(); got != tt.want {
+				t.Errorf("Converged() = %v, want %v", got, tt.want)
+			}
+		})
 	}
 }
 
-func TestConverged_WithOnlyNits(t *testing.T) {
-	c := Critique{Nits: []string{"typo"}}
-	if !c.Converged() {
-		t.Error("nits-only should converge")
+func TestStalled(t *testing.T) {
+	c := func(findings ...string) Critique { return Critique{Blocking: findings} }
+	tests := []struct {
+		name string
+		in   []Critique
+		want bool
+	}{
+		{name: "too few critiques", in: []Critique{c("a"), c("a")}, want: false},
+		{name: "falling counts", in: []Critique{c("a", "b", "c"), c("a", "b"), c("a")}, want: false},
+		{name: "flat and identical", in: []Critique{c("a", "b"), c("a", "b"), c("a", "b")}, want: true},
+		{name: "flat but rephrased", in: []Critique{c("a", "b"), c("a", "b"), c("a", "different b")}, want: false},
+		{name: "rising", in: []Critique{c("a"), c("a", "b"), c("a", "b", "c")}, want: false},
+		{name: "flat with one new finding added", in: []Critique{c("a", "b"), c("a", "c"), c("a", "c")}, want: false},
+		{name: "zero blocking is handled before stall", in: []Critique{c(), c(), c()}, want: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := stalled(tt.in); got != tt.want {
+				t.Errorf("stalled() = %v, want %v", got, tt.want)
+			}
+		})
 	}
 }
 
-func TestConverged_WithImportant(t *testing.T) {
-	c := Critique{Important: []string{"missing context"}}
-	if c.Converged() {
-		t.Error("important findings should NOT converge")
+func TestFindingKey(t *testing.T) {
+	findings := []string{
+		"- The Draft Claims Foo   IS bar — RESOLVED BY: replace it with baz",
+		"* the draft claims foo is bar - resolved by: delete the sentence",
+		"••• THE DRAFT CLAIMS FOO\n\tIS BAR — RESOLVED BY: cite the correct fact",
+	}
+	want := findingKey(findings[0])
+	for _, finding := range findings[1:] {
+		if got := findingKey(finding); got != want {
+			t.Errorf("findingKey(%q) = %q, want %q", finding, got, want)
+		}
 	}
 }
