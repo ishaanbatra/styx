@@ -40,7 +40,7 @@ func cmdDoctor(args []string) error {
 	if rp, err := paths.RoutingPath(); err == nil {
 		if cp, err := paths.ModelsCachePath(); err == nil {
 			opener := func() (*memory.Store, memory.Embedder, func()) {
-				return globalCorrectionStore(r.Brain.EmbedModel)
+				return globalCorrectionStore(r.Ollama.Host, r.Brain.EmbedModel)
 			}
 			if err := runModelRefresh(rp, cp, time.Now(), opener); err != nil {
 				fmt.Printf("! model refresh skipped: %v\n", err)
@@ -89,7 +89,7 @@ func cmdDoctor(args []string) error {
 	fmt.Println(mlxDoctorStatus(exec.LookPath))
 
 	required := requiredOllamaModels(r)
-	tags, err := fetchOllamaTags("http://localhost:11434")
+	tags, err := fetchOllamaTags(r.Ollama.Host)
 	if err != nil {
 		fmt.Printf("x ollama unreachable: %v (REPL will degrade to ask-the-user routing)\n", err)
 		return reportDoctor(false)

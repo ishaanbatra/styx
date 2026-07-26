@@ -44,7 +44,7 @@ type Escalator interface {
 
 // Ollama is the production brain: a small local model with structured output.
 type Ollama struct {
-	BaseURL             string  // e.g. http://localhost:11434
+	BaseURL             string  // Ollama HTTP endpoint
 	Model               string  // e.g. qwen2.5-coder:7b (a fast non-reasoning instruct model)
 	KeepAlive           string  // ollama model residency policy from routing config
 	ConfidenceThreshold float64 // escalate below this (0 disables)

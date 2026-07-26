@@ -1,5 +1,4 @@
-// Package ollama implements the Channel interface against a local Ollama
-// instance (http://localhost:11434 by default).
+// Package ollama implements the Channel interface against an Ollama instance.
 package ollama
 
 import (

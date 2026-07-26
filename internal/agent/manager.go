@@ -44,8 +44,9 @@ type Manager struct {
 	ThresholdPct float64                                                // distill when context exceeds this percent of window
 	DistillModel string                                                 // model for distill turns (haiku tier)
 	Timeout      time.Duration
-	OnCompact    func(threadName string) // REPL shows "thread compacted"; may be nil
-	Board        *activity.Board         // liveness board for /watch + heartbeat; nil ok
+	OnCompact    func(threadName string)          // REPL shows "thread compacted"; may be nil
+	Logf         func(format string, args ...any) // non-fatal bookkeeping errors; nil ok
+	Board        *activity.Board                  // liveness board for /watch + heartbeat; nil ok
 }
 
 // BoardLabel namespaces an activity-board key by project so two projects each
@@ -148,7 +149,7 @@ func (m *Manager) record(ctx context.Context, spec DispatchSpec, res TurnResult,
 	if sendErr != nil {
 		kind = "other"
 	}
-	_ = m.Budget.Record(ctx, budget.Event{
+	if err := m.Budget.Record(ctx, budget.Event{
 		Channel:   spec.CLI,
 		Verb:      "thread",
 		Model:     spec.Model,
@@ -158,7 +159,11 @@ func (m *Manager) record(ctx context.Context, spec DispatchSpec, res TurnResult,
 		ErrorKind: kind,
 		Project:   m.ProjectID,
 		RunID:     m.RunID,
-	})
+	}); err != nil {
+		if m.Logf != nil {
+			m.Logf("record thread usage (%s) failed: %v", spec.CLI, err)
+		}
+	}
 }
 
 // maybeDistill restarts a resume-capable thread when its context crosses the

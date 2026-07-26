@@ -15,10 +15,12 @@ import (
 // fakeChan emits canned responses for each call.
 type fakeChan struct {
 	responses []string
+	prompts   []string
 	calls     int
 }
 
 func (f *fakeChan) Send(ctx context.Context, prompt string) (string, error) {
+	f.prompts = append(f.prompts, prompt)
 	if f.calls >= len(f.responses) {
 		return "", errors.New("ran out of canned responses")
 	}
@@ -27,10 +29,14 @@ func (f *fakeChan) Send(ctx context.Context, prompt string) (string, error) {
 	return r, nil
 }
 
-func TestLoop_ConvergesImmediately(t *testing.T) {
-	drafter := &fakeChan{responses: []string{"draft 1"}}
+func longDraft(label string) string {
+	return "# " + label + "\n\n" + strings.Repeat("This sentence contains supported research detail. ", 8)
+}
+
+func TestLoop_ConvergesWithResidualImportants(t *testing.T) {
+	drafter := &fakeChan{responses: []string{longDraft("draft 1")}}
 	critic := &fakeChan{responses: []string{
-		`{"blocking":[],"important":[],"nits":["small typo"]}`,
+		`{"blocking":[],"important":["could compare another real alternative"],"nits":["small typo"]}`,
 	}}
 	b, err := Loop(context.Background(), "what is X?", drafter, critic, progress.Quiet())
 	if err != nil {
@@ -51,7 +57,7 @@ func TestLoop_ConvergesImmediately(t *testing.T) {
 }
 
 func TestLoop_ConvergesAfterRevise(t *testing.T) {
-	drafter := &fakeChan{responses: []string{"draft 1", "draft 2 (revised)"}}
+	drafter := &fakeChan{responses: []string{longDraft("draft 1"), longDraft("draft 2 revised")}}
 	critic := &fakeChan{responses: []string{
 		`{"blocking":["a","b"],"important":["c"],"nits":[]}`,
 		`{"blocking":[],"important":[],"nits":[]}`,
@@ -68,19 +74,47 @@ func TestLoop_ConvergesAfterRevise(t *testing.T) {
 	}
 }
 
-func TestLoop_MaxRoundsExhausted(t *testing.T) {
-	// 6 rounds + 1 initial draft = 7 drafter calls, 6 critic calls.
-	drafts := []string{
-		"d1", "d2-different", "d3-different",
-		"d4-different", "d5-different", "d6-different", "d7-different",
+func TestLoop_ConvergesOnPlateau(t *testing.T) {
+	drafter := &fakeChan{responses: []string{
+		longDraft("d1"), longDraft("d2"), longDraft("d3"), longDraft("d4"),
+	}}
+	critic := &fakeChan{responses: []string{
+		`{"blocking":["A is wrong - because A - RESOLVED BY: fix A","B is wrong - because B - RESOLVED BY: fix B","C is wrong - because C - RESOLVED BY: fix C"],"important":[],"nits":[]}`,
+		`{"blocking":["A is wrong - because A - RESOLVED BY: correct A","B is wrong - because B - RESOLVED BY: correct B"],"important":[],"nits":[]}`,
+		`{"blocking":["A is wrong - because A - RESOLVED BY: delete A","B is wrong - because B - RESOLVED BY: delete B"],"important":[],"nits":[]}`,
+		`{"blocking":["A is wrong - because A - RESOLVED BY: replace A","B is wrong - because B - RESOLVED BY: replace B"],"important":[],"nits":[]}`,
+	}}
+	b, err := Loop(context.Background(), "q", drafter, critic, progress.Quiet())
+	if err != nil {
+		t.Fatal(err)
 	}
-	criticBlocking := `{"blocking":["x"],"important":[],"nits":[]}`
-	criticResponses := []string{
-		criticBlocking, criticBlocking, criticBlocking,
-		criticBlocking, criticBlocking, criticBlocking,
+	if b.Status != "converged" {
+		t.Errorf("Status = %q, want converged", b.Status)
 	}
-	drafter := &fakeChan{responses: drafts}
-	critic := &fakeChan{responses: criticResponses}
+	if len(b.Critiques) != 4 {
+		t.Errorf("Critiques = %d, want 4", len(b.Critiques))
+	}
+	if !strings.Contains(b.Note, "plateau") {
+		t.Errorf("Note = %q, want plateau detail", b.Note)
+	}
+	if drafter.calls != 4 {
+		t.Errorf("drafter calls = %d, want 4", drafter.calls)
+	}
+}
+
+func TestLoop_PlateauNeedsIdenticalFindings(t *testing.T) {
+	drafter := &fakeChan{responses: []string{
+		longDraft("d1"), longDraft("d2"), longDraft("d3"),
+		longDraft("d4"), longDraft("d5"), longDraft("d6"),
+	}}
+	critic := &fakeChan{responses: []string{
+		`{"blocking":["a","b"],"important":[],"nits":[]}`,
+		`{"blocking":["a","c"],"important":[],"nits":[]}`,
+		`{"blocking":["a","d"],"important":[],"nits":[]}`,
+		`{"blocking":["a","e"],"important":[],"nits":[]}`,
+		`{"blocking":["a","f"],"important":[],"nits":[]}`,
+		`{"blocking":["a","g"],"important":[],"nits":[]}`,
+	}}
 	b, err := Loop(context.Background(), "q", drafter, critic, progress.Quiet())
 	if err != nil {
 		t.Fatal(err)
@@ -90,14 +124,188 @@ func TestLoop_MaxRoundsExhausted(t *testing.T) {
 	}
 }
 
-func TestLoop_OscillatesAndBails(t *testing.T) {
-	// drafter alternates between A and B; critic always says blocking.
-	// After round 3 (draft index 3) we should detect draft[3] == draft[1].
-	drafter := &fakeChan{responses: []string{"A", "B", "A", "B"}}
+func TestLoop_RisingBlockingRunsToCap(t *testing.T) {
+	drafter := &fakeChan{responses: []string{
+		longDraft("d1"), longDraft("d2"), longDraft("d3"),
+		longDraft("d4"), longDraft("d5"), longDraft("d6"),
+	}}
+	critic := &fakeChan{responses: []string{
+		`{"blocking":["a"],"important":[],"nits":[]}`,
+		`{"blocking":["a","b"],"important":[],"nits":[]}`,
+		`{"blocking":["a","b","c"],"important":[],"nits":[]}`,
+		`{"blocking":["a","b","c","d"],"important":[],"nits":[]}`,
+		`{"blocking":["a","b","c","d","e"],"important":[],"nits":[]}`,
+		`{"blocking":["a","b","c","d","e","f"],"important":[],"nits":[]}`,
+	}}
+	b, err := Loop(context.Background(), "q", drafter, critic, progress.Quiet())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.Status != "max_rounds_exhausted" {
+		t.Errorf("Status = %q, want max_rounds_exhausted", b.Status)
+	}
+	if b.Final != 0 {
+		t.Errorf("Final = %d, want 0", b.Final)
+	}
+}
+
+func TestLoop_NoReviseAfterFinalRound(t *testing.T) {
+	drafter := &fakeChan{responses: []string{
+		longDraft("d1"), longDraft("d2"), longDraft("d3"),
+		longDraft("d4"), longDraft("d5"), longDraft("d6"),
+	}}
+	critic := &fakeChan{responses: []string{
+		`{"blocking":["a"],"important":[],"nits":[]}`,
+		`{"blocking":["b"],"important":[],"nits":[]}`,
+		`{"blocking":["c"],"important":[],"nits":[]}`,
+		`{"blocking":["d"],"important":[],"nits":[]}`,
+		`{"blocking":["e"],"important":[],"nits":[]}`,
+		`{"blocking":["f"],"important":[],"nits":[]}`,
+	}}
+	b, err := Loop(context.Background(), "q", drafter, critic, progress.Quiet())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b.Drafts) != MaxRounds || len(b.Critiques) != MaxRounds {
+		t.Errorf("Drafts/Critiques = %d/%d, want %d/%d", len(b.Drafts), len(b.Critiques), MaxRounds, MaxRounds)
+	}
+	if drafter.calls != MaxRounds {
+		t.Errorf("drafter calls = %d, want %d", drafter.calls, MaxRounds)
+	}
+}
+
+func TestLoop_BestDraftWins(t *testing.T) {
+	drafter := &fakeChan{responses: []string{
+		longDraft("draft one"), longDraft("draft two is best"), longDraft("draft three"),
+		longDraft("draft four"), longDraft("draft five"), longDraft("draft six"),
+	}}
+	critic := &fakeChan{responses: []string{
+		`{"blocking":["a","b","c","d","e"],"important":[],"nits":[]}`,
+		`{"blocking":["f"],"important":[],"nits":[]}`,
+		`{"blocking":["g","h","i"],"important":[],"nits":[]}`,
+		`{"blocking":["j","k","l","m"],"important":[],"nits":[]}`,
+		`{"blocking":["n","o","p","q","r"],"important":[],"nits":[]}`,
+		`{"blocking":["s","t","u","v","w","x"],"important":[],"nits":[]}`,
+	}}
+	b, err := Loop(context.Background(), "q", drafter, critic, progress.Quiet())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.Final != 1 {
+		t.Fatalf("Final = %d, want 1", b.Final)
+	}
+	out := RenderBrief(b)
+	if !strings.Contains(out, "draft two is best") {
+		t.Errorf("rendered brief does not contain selected draft:\n%s", out)
+	}
+	if !strings.Contains(out, "Selected round 2's draft (1 blocking) over round 6's (6 blocking)") {
+		t.Errorf("rendered brief does not explain selection:\n%s", out)
+	}
+}
+
+func TestLoop_BlankReviseRetriesOnce(t *testing.T) {
+	drafter := &fakeChan{responses: []string{longDraft("d1"), "", longDraft("d2")}}
+	critic := &fakeChan{responses: []string{
+		`{"blocking":["wrong fact"],"important":[],"nits":[]}`,
+		`{"blocking":[],"important":[],"nits":[]}`,
+	}}
+	var buf bytes.Buffer
+	b, err := Loop(context.Background(), "q", drafter, critic, progress.New(&buf, false, true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b.Drafts) != 2 || !strings.Contains(b.Drafts[1], "d2") {
+		t.Errorf("Drafts = %#v, want usable retry as draft 2", b.Drafts)
+	}
+	if !strings.Contains(buf.String(), "retrying once") {
+		t.Errorf("progress missing retry narration:\n%s", buf.String())
+	}
+}
+
+func TestLoop_BlankReviseTwiceEndsEarly(t *testing.T) {
+	drafter := &fakeChan{responses: []string{longDraft("d1"), "", "   "}}
+	critic := &fakeChan{responses: []string{`{"blocking":["wrong fact"],"important":[],"nits":[]}`}}
+	var buf bytes.Buffer
+	b, err := Loop(context.Background(), "q", drafter, critic, progress.New(&buf, false, true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.Status != "max_rounds_exhausted" || len(b.Drafts) != 1 {
+		t.Errorf("Status/Drafts = %q/%d, want max_rounds_exhausted/1", b.Status, len(b.Drafts))
+	}
+	if !strings.Contains(b.Note, "empty draft") {
+		t.Errorf("Note = %q, want empty draft detail", b.Note)
+	}
+	if !strings.Contains(buf.String(), "no usable draft twice") {
+		t.Errorf("progress missing terminal blank narration:\n%s", buf.String())
+	}
+}
+
+func TestLoop_CollapsedReviseTreatedAsBlank(t *testing.T) {
+	initial := "initial " + strings.Repeat("a", 3000)
+	metaEssay := strings.Repeat("meta", 37) + "xx"
+	good := "revised " + strings.Repeat("b", 2900)
+	drafter := &fakeChan{responses: []string{initial, metaEssay, good}}
+	critic := &fakeChan{responses: []string{
+		`{"blocking":["wrong fact"],"important":[],"nits":[]}`,
+		`{"blocking":[],"important":[],"nits":[]}`,
+	}}
+	var buf bytes.Buffer
+	b, err := Loop(context.Background(), "q", drafter, critic, progress.New(&buf, false, true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b.Drafts) != 2 || b.Drafts[1] != good {
+		t.Errorf("Drafts did not retain the usable retry")
+	}
+	for _, draft := range b.Drafts {
+		if draft == metaEssay {
+			t.Error("collapsed meta-essay entered Drafts")
+		}
+	}
+	if !strings.Contains(buf.String(), "retrying once") {
+		t.Errorf("progress missing retry narration:\n%s", buf.String())
+	}
+}
+
+func TestLoop_BlankInitialDraft(t *testing.T) {
+	tests := []struct {
+		name      string
+		responses []string
+		wantErr   bool
+	}{
+		{name: "retry succeeds", responses: []string{"", longDraft("d1")}},
+		{name: "retry is also blank", responses: []string{"", ""}, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			drafter := &fakeChan{responses: tt.responses}
+			critic := &fakeChan{responses: []string{`{"blocking":[],"important":[],"nits":[]}`}}
+			b, err := Loop(context.Background(), "q", drafter, critic, progress.Quiet())
+			if tt.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "initial draft") {
+					t.Fatalf("error = %v, want initial draft error", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if b.Status != "converged" || drafter.calls != 2 {
+				t.Errorf("Status/calls = %q/%d, want converged/2", b.Status, drafter.calls)
+			}
+		})
+	}
+}
+
+func TestLoop_OscillationStillDetected(t *testing.T) {
+	a := longDraft("A")
+	bDraft := longDraft("B")
+	drafter := &fakeChan{responses: []string{a, bDraft, a}}
 	critic := &fakeChan{responses: []string{
 		`{"blocking":["x"],"important":[],"nits":[]}`,
-		`{"blocking":["x"],"important":[],"nits":[]}`,
-		`{"blocking":["x"],"important":[],"nits":[]}`,
+		`{"blocking":["y"],"important":[],"nits":[]}`,
+		`{"blocking":["z"],"important":[],"nits":[]}`,
 	}}
 	b, err := Loop(context.Background(), "q", drafter, critic, progress.Quiet())
 	if err != nil {
@@ -108,32 +316,110 @@ func TestLoop_OscillatesAndBails(t *testing.T) {
 	}
 }
 
-func TestRenderBrief_HasAllSections(t *testing.T) {
-	b := &Brief{
-		Query:  "q",
-		Status: "converged",
-		Drafts: []string{"final draft"},
-		Critiques: []Critique{
-			{Blocking: []string{"a"}, Important: []string{"b"}, Nits: []string{"n"}},
-			{Nits: []string{"only-nit"}},
-		},
-		DrafterChannel: "agy",
-		CriticChannel:  "codex",
+func TestCritiquePrompt(t *testing.T) {
+	drafter := &fakeChan{responses: []string{longDraft("d1"), longDraft("d2")}}
+	firstFinding := "the draft says X - X is wrong - RESOLVED BY: say Y"
+	critic := &fakeChan{responses: []string{
+		`{"blocking":["` + firstFinding + `"],"important":[],"nits":[]}`,
+		`{"blocking":[],"important":[],"nits":[]}`,
+	}}
+	if _, err := Loop(context.Background(), "q", drafter, critic, progress.Quiet()); err != nil {
+		t.Fatal(err)
 	}
-	out := RenderBrief(b)
-	for _, want := range []string{
-		"# Research Brief",
-		"q",
-		"converged",
-		"final draft",
-		"Convergence Trace",
-		"Remaining Nits",
-		"only-nit",
-	} {
+	if len(critic.prompts) != 2 {
+		t.Fatalf("critic prompts = %d, want 2", len(critic.prompts))
+	}
+	t.Run("round one has no previous critique", func(t *testing.T) {
+		if strings.Contains(critic.prompts[0], "YOUR PREVIOUS CRITIQUE") {
+			t.Errorf("round-one prompt unexpectedly contains previous critique header")
+		}
+		for _, want := range []string{"benchmarks", "acceptance criteria"} {
+			if !strings.Contains(critic.prompts[0], want) {
+				t.Errorf("round-one prompt missing %q", want)
+			}
+		}
+	})
+	t.Run("round two carries critique and repeat rules", func(t *testing.T) {
+		for _, want := range []string{"YOUR PREVIOUS CRITIQUE", firstFinding, "Rules for repeat findings"} {
+			if !strings.Contains(critic.prompts[1], want) {
+				t.Errorf("round-two prompt missing %q", want)
+			}
+		}
+	})
+}
+
+func TestRevisePrompt_ForbidsHedgingAndEmptyOutput(t *testing.T) {
+	out := revisePrompt(longDraft("draft"), Critique{Blocking: []string{"wrong fact"}})
+	for _, want := range []string{"Hedging is not a fix", "pending verification", "standalone document", "empty response"} {
 		if !strings.Contains(out, want) {
-			t.Errorf("missing %q. out:\n%s", want, out)
+			t.Errorf("revise prompt missing %q", want)
 		}
 	}
+}
+
+func TestDraftPrompt_ForbidsInventedIdentifiers(t *testing.T) {
+	out := draftPrompt("query")
+	for _, want := range []string{"Do not invent identifiers", "model names", "commit hashes", "pending verification"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("draft prompt missing %q", want)
+		}
+	}
+}
+
+func TestRenderBrief_Dissent(t *testing.T) {
+	t.Run("unresolved blocking", func(t *testing.T) {
+		out := RenderBrief(&Brief{
+			Drafts:    []string{"selected draft"},
+			Critiques: []Critique{{Blocking: []string{"the unresolved fact"}}},
+		})
+		for _, want := range []string{"Unresolved Objections", "the unresolved fact"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("rendered brief missing %q:\n%s", want, out)
+			}
+		}
+	})
+
+	t.Run("zero blocking has no dissent sections", func(t *testing.T) {
+		out := RenderBrief(&Brief{Drafts: []string{"draft"}, Critiques: []Critique{{}}})
+		for _, unwanted := range []string{"Unresolved Objections", "Unresolved Concerns"} {
+			if strings.Contains(out, unwanted) {
+				t.Errorf("rendered brief unexpectedly contains %q:\n%s", unwanted, out)
+			}
+		}
+	})
+
+	t.Run("out of range final falls back to last", func(t *testing.T) {
+		out := RenderBrief(&Brief{
+			Final:     99,
+			Drafts:    []string{"first draft", "last draft"},
+			Critiques: []Critique{{Blocking: []string{"first"}}, {Blocking: []string{"last"}}},
+		})
+		if !strings.Contains(out, "last draft") || strings.Contains(out, "first draft\n\n---") {
+			t.Errorf("out-of-range Final did not render last draft:\n%s", out)
+		}
+	})
+
+	t.Run("selection line only for non-last final", func(t *testing.T) {
+		for _, tt := range []struct {
+			name  string
+			final int
+			want  bool
+		}{
+			{name: "selected earlier draft", final: 0, want: true},
+			{name: "selected last draft", final: 1, want: false},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				out := RenderBrief(&Brief{
+					Final:     tt.final,
+					Drafts:    []string{"first draft", "last draft"},
+					Critiques: []Critique{{Blocking: []string{"a"}}, {Blocking: []string{"b", "c"}}},
+				})
+				if got := strings.Contains(out, "_Selected round"); got != tt.want {
+					t.Errorf("selection line present = %v, want %v:\n%s", got, tt.want, out)
+				}
+			})
+		}
+	})
 }
 
 func TestExtractURLs(t *testing.T) {
@@ -293,7 +579,7 @@ func TestCurlFetch_RefusesRedirects(t *testing.T) {
 
 func TestLoop_EmitsRoundProgress(t *testing.T) {
 	// drafter: initial draft then a revised draft.
-	drafter := &fakeChan{responses: []string{"draft 1", "draft 2 revised"}}
+	drafter := &fakeChan{responses: []string{longDraft("draft 1"), longDraft("draft 2 revised")}}
 	// critic: first round has findings (forces a revise), second converges.
 	critic := &fakeChan{responses: []string{
 		`{"blocking":["missing context"],"important":["weak evidence"],"nits":[]}`,

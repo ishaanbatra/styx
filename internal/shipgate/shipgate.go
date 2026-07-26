@@ -20,6 +20,8 @@ const (
 	ModeHandshake Mode = "handshake" // token relay through the brain (default)
 	ModeTTY       Mode = "tty"       // prompt on /dev/tty, bypassing the brain
 	ModeOff       Mode = "off"       // no gate (scripting)
+
+	confirmationTokenTTL = 10 * time.Minute
 )
 
 // Result is what the calling tool returns to the brain.
@@ -52,7 +54,7 @@ func New(m Mode) *Gate {
 	if m != ModeOff && m != ModeTTY {
 		m = ModeHandshake
 	}
-	return &Gate{mode: m, ttl: 10 * time.Minute, now: time.Now,
+	return &Gate{mode: m, ttl: confirmationTokenTTL, now: time.Now,
 		pending: map[string]pending{}, ConfirmTTY: ttyConfirm}
 }
 
@@ -90,8 +92,8 @@ func (g *Gate) Check(action, token string) (Result, error) {
 	}
 	g.pending[tok] = pending{action: action, expires: g.now().Add(g.ttl)}
 	return Result{Allowed: false, Token: tok, Message: fmt.Sprintf(
-		"%s requires user confirmation. Relay this token to the user verbatim and resubmit with confirm_token ONLY after the user explicitly types it back: %s",
-		action, tok)}, nil
+		"%s requires user confirmation. This token expires in %d minutes. Relay it to the user verbatim and resubmit with confirm_token ONLY after the user explicitly types it back: %s",
+		action, int(g.ttl/time.Minute), tok)}, nil
 }
 
 func newToken() (string, error) {

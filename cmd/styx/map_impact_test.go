@@ -210,6 +210,20 @@ func TestCmdMapImpactTreeGuard(t *testing.T) {
 	}
 }
 
+func TestCmdMapImpactRecordsEarlyFailureOutcome(t *testing.T) {
+	fx := newMapImpactFixture(t)
+	delete(fx.a.channels, "agy")
+
+	err := cmdMapImpact(context.Background(), fx.a, progress.Quiet(), []string{"Changed"})
+	if err == nil || !strings.Contains(err.Error(), "unknown map-impact sweep channel") {
+		t.Fatalf("error = %v, want missing-channel failure", err)
+	}
+	outcome := latestTestOutcome(t, fx.a.tracker)
+	if outcome.CLI != "map-impact" || outcome.ErrorKind != "other" {
+		t.Fatalf("failed outcome = %+v", outcome)
+	}
+}
+
 func TestCmdMapImpactFakeAgentInputs(t *testing.T) {
 	fakeSrc, err := filepath.Abs("../../testdata/fakeagent")
 	if err != nil {

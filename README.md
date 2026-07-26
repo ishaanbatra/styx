@@ -226,11 +226,13 @@ work is needed, call `collect` with `wait: true` instead of polling; it blocks,
 streams the same heartbeats, and returns the result inline. A `timeout_s`
 expiry or Esc detaches only the wait, leaving the tasks running and
 collectible. For very long dispatches, raise your MCP client's tool-call
-timeout (Claude Code: `MCP_TOOL_TIMEOUT`).
+timeout (Claude Code: `MCP_TOOL_TIMEOUT`). For long pipelines, hosts that
+support per-server timeout settings should raise the styx server timeout.
 
 ## Configuration
 
-- `~/.config/styx/routing.toml` — routing rules + budget caps (you edit this)
+- `~/.config/styx/routing.toml` — routing rules + budget caps; `[ollama].host`
+  overrides `OLLAMA_HOST` (scheme-less `host:port` is accepted)
 - `~/.config/styx/projects.toml` — registered projects (auto-managed)
 - `~/.config/styx/state/usage.db` — append-only sqlite usage log
 - `~/.config/styx/state/memory/<id>.db` — per-project memory, keyed by stable project id

@@ -143,6 +143,82 @@ func TestRoute_ParallelRule(t *testing.T) {
 	}
 }
 
+func TestRoute_ParallelAvailabilityAndFallbacks(t *testing.T) {
+	rule := config.Rule{
+		Verb:           "review",
+		Parallel:       []string{"claude:sonnet", "codex:gpt-5"},
+		Fallback:       []string{"codex:gpt-5-mini", "agy:gemini-pro", "ollama:qwen"},
+		SynthesizeWith: "claude:sonnet",
+	}
+	tests := []struct {
+		name       string
+		caps       config.BudgetCaps
+		used       map[string]float64
+		broken     map[string]bool
+		fallback   []string
+		want       []ChannelModel
+		degraded   bool
+		reasonBits []string
+	}{
+		{
+			name:     "available targets remain unchanged",
+			want:     []ChannelModel{{Channel: "claude", Model: "sonnet"}, {Channel: "codex", Model: "gpt-5"}},
+			degraded: false,
+		},
+		{
+			name:       "over-cap slot is substituted",
+			caps:       config.BudgetCaps{Claude: config.ChannelCap{CapPct: 80}},
+			used:       map[string]float64{"claude": 90},
+			want:       []ChannelModel{{Channel: "agy", Model: "gemini-pro"}, {Channel: "codex", Model: "gpt-5"}},
+			degraded:   true,
+			reasonBits: []string{"slot 1", "claude:sonnet", "over-cap", "substituted agy:gemini-pro"},
+		},
+		{
+			name:       "breaker-open slot skips colliding fallback",
+			broken:     map[string]bool{"claude": true},
+			want:       []ChannelModel{{Channel: "agy", Model: "gemini-pro"}, {Channel: "codex", Model: "gpt-5"}},
+			degraded:   true,
+			reasonBits: []string{"slot 1", "breaker-open", "substituted agy:gemini-pro"},
+		},
+		{
+			name:       "no non-colliding substitute keeps target",
+			caps:       config.BudgetCaps{Claude: config.ChannelCap{CapPct: 80}},
+			used:       map[string]float64{"claude": 90},
+			fallback:   []string{"codex:gpt-5-mini"},
+			want:       []ChannelModel{{Channel: "claude", Model: "sonnet"}, {Channel: "codex", Model: "gpt-5"}},
+			degraded:   true,
+			reasonBits: []string{"slot 1", "over-cap", "no available non-colliding fallback", "kept target"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			testRule := rule
+			if tt.fallback != nil {
+				testRule.Fallback = tt.fallback
+			}
+			r := newRouter([]config.Rule{testRule}, tt.caps, tt.used)
+			r.Breaker = availabilityBreaker(tt.broken)
+
+			dec, err := r.Route(context.Background(), Request{Verb: "review"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(tt.want, dec.ParallelTargets); diff != "" {
+				t.Fatalf("ParallelTargets mismatch (-want +got):\n%s", diff)
+			}
+			if dec.Degraded != tt.degraded {
+				t.Fatalf("Degraded = %v, want %v", dec.Degraded, tt.degraded)
+			}
+			for _, bit := range tt.reasonBits {
+				if !contains(dec.Reason, bit) {
+					t.Errorf("Reason %q does not contain %q", dec.Reason, bit)
+				}
+			}
+		})
+	}
+}
+
 func TestParseChannelModel_BareChannel(t *testing.T) {
 	cm, err := parseChannelModel("codex")
 	if err != nil {

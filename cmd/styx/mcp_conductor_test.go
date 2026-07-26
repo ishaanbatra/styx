@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,8 +17,11 @@ import (
 	"github.com/ishaanbatra/styx/internal/channel"
 	channelmlx "github.com/ishaanbatra/styx/internal/channel/mlx"
 	"github.com/ishaanbatra/styx/internal/config"
+	"github.com/ishaanbatra/styx/internal/mcpserver"
 	"github.com/ishaanbatra/styx/internal/memory"
 	"github.com/ishaanbatra/styx/internal/paths"
+	"github.com/ishaanbatra/styx/internal/progress"
+	"github.com/ishaanbatra/styx/internal/router"
 	"github.com/ishaanbatra/styx/internal/shipgate"
 )
 
@@ -342,13 +347,197 @@ func TestPipelineRunShipHandshake(t *testing.T) {
 		if res["done"] != true || res["pipeline"] != "ship" {
 			t.Fatalf("pipeline_run ship result = %v", res)
 		}
+		if res["pr_url"] != "https://example.test/pr/17" {
+			t.Fatalf("pipeline_run ship pr_url = %v, want created PR URL", res["pr_url"])
+		}
+		metadataErrors, ok := res["metadata_errors"].([]any)
+		if !ok || len(metadataErrors) != 0 {
+			t.Fatalf("pipeline_run ship metadata_errors = %#v, want []", res["metadata_errors"])
+		}
 	})
+}
+
+func TestPipelineRunShipSurfacesPRCreationFailure(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	repo := initShipTestRepo(t, true)
+	shipTestFeatureCommit(t, repo)
+	withShipTestTarget(t, repo)
+
+	binDir := t.TempDir()
+	gh := `#!/bin/sh
+if [ "$1 $2" = "pr create" ]; then
+  echo "GitHub outage" >&2
+  exit 1
+fi
+if [ "$1 $2" = "pr view" ]; then
+  exit 2
+fi
+exit 1
+`
+	if err := os.WriteFile(filepath.Join(binDir, "gh"), []byte(gh), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	d := &conductorDeps{a: &app{}, gate: shipgate.New(shipgate.ModeOff)}
+	res, err := callTool(t, d, "pipeline_run", map[string]any{
+		"pipeline": "ship", "arg": "publish feature",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res["done"] != true || res["pipeline"] != "ship" || res["pr_url"] != "" {
+		t.Fatalf("pipeline_run ship result = %v", res)
+	}
+	metadataErrors, ok := res["metadata_errors"].([]any)
+	if !ok || len(metadataErrors) != 1 {
+		t.Fatalf("pipeline_run ship metadata_errors = %#v, want one error", res["metadata_errors"])
+	}
+	metadataError, ok := metadataErrors[0].(string)
+	if !ok || !strings.Contains(metadataError, "gh pr create") || !strings.Contains(metadataError, "GitHub outage") {
+		t.Fatalf("pipeline_run ship metadata error = %#v, want gh create failure", metadataErrors[0])
+	}
 }
 
 func TestPipelineRunRejectsUnknown(t *testing.T) {
 	d := &conductorDeps{gate: shipgate.New(shipgate.ModeOff)}
 	if _, err := callTool(t, d, "pipeline_run", map[string]any{"pipeline": "yolo"}); err == nil {
 		t.Fatal("unknown pipeline must error")
+	}
+}
+
+type slowReviewChannel struct {
+	delay time.Duration
+}
+
+func (c *slowReviewChannel) Name() string { return "slow-review" }
+func (c *slowReviewChannel) BudgetState(context.Context) (channel.Budget, error) {
+	return channel.Budget{}, nil
+}
+func (c *slowReviewChannel) Send(ctx context.Context, _ channel.Request) (channel.Response, error) {
+	select {
+	case <-ctx.Done():
+		return channel.Response{}, ctx.Err()
+	case <-time.After(c.delay):
+		return channel.Response{Text: "BLOCKING:\nNone\nIMPORTANT:\nNone\nNIT:\nNone"}, nil
+	}
+}
+
+func TestPipelineRunHeartbeatProgress(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	repo := initShipTestRepo(t, false)
+	shipTestFeatureCommit(t, repo)
+	withShipTestTarget(t, repo)
+
+	tracker, err := budget.New(filepath.Join(t.TempDir(), "usage.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tracker.Close() })
+
+	heartbeatInterval := 5 * time.Millisecond
+	d := &conductorDeps{
+		a: &app{
+			router: router.FromConfig(config.Routing{Rules: []config.Rule{{
+				Verb: "review",
+				Use:  "ollama:test",
+			}}}, tracker),
+			tracker:  tracker,
+			channels: map[string]channel.Channel{"ollama": &slowReviewChannel{delay: 40 * time.Millisecond}},
+			progress: progress.Quiet(),
+		},
+		gate: shipgate.New(shipgate.ModeOff),
+	}
+	srv := mcpserver.New("styx", "test", conductorToolsWithHeartbeatInterval(d, heartbeatInterval))
+	serverInR, serverInW := io.Pipe()
+	serverOutR, serverOutW := io.Pipe()
+	serveDone := make(chan error, 1)
+	go func() {
+		err := srv.Serve(context.Background(), serverInR, serverOutW)
+		_ = serverOutW.Close()
+		serveDone <- err
+	}()
+
+	lines := make(chan []byte, 16)
+	scanDone := make(chan error, 1)
+	go func() {
+		scanner := bufio.NewScanner(serverOutR)
+		for scanner.Scan() {
+			lines <- append([]byte(nil), scanner.Bytes()...)
+		}
+		close(lines)
+		scanDone <- scanner.Err()
+	}()
+
+	request := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"pipeline_run","arguments":{"pipeline":"review"},"_meta":{"progressToken":"heartbeat-test"}}}`)
+	if _, err := serverInW.Write(append(request, '\n')); err != nil {
+		t.Fatal(err)
+	}
+
+	var progressValues []float64
+	var response []byte
+	responseSeen := false
+	deadline := time.After(2 * time.Second)
+	for !responseSeen {
+		select {
+		case line := <-lines:
+			var message struct {
+				ID     json.RawMessage `json:"id"`
+				Method string          `json:"method"`
+				Params struct {
+					Progress float64 `json:"progress"`
+					Message  string  `json:"message"`
+				} `json:"params"`
+				Result struct {
+					IsError bool `json:"isError"`
+				} `json:"result"`
+			}
+			if err := json.Unmarshal(line, &message); err != nil {
+				t.Fatalf("decode MCP output %q: %v", line, err)
+			}
+			if message.Method == "notifications/progress" {
+				if !strings.Contains(message.Params.Message, "review: still running") {
+					t.Errorf("progress message = %q, want review heartbeat", message.Params.Message)
+				}
+				progressValues = append(progressValues, message.Params.Progress)
+			}
+			responseSeen = string(message.ID) == "1"
+			if responseSeen {
+				response = append([]byte(nil), line...)
+				if message.Result.IsError {
+					t.Fatalf("pipeline_run returned an MCP tool error: %s", line)
+				}
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for pipeline_run response")
+		}
+	}
+
+	if len(progressValues) < 2 {
+		t.Fatalf("progress notifications = %v, want at least 2 (response: %s)", progressValues, response)
+	}
+	for i := 1; i < len(progressValues); i++ {
+		if progressValues[i] <= progressValues[i-1] {
+			t.Fatalf("progress notifications are not strictly monotonic: %v", progressValues)
+		}
+	}
+
+	select {
+	case line := <-lines:
+		t.Fatalf("heartbeat continued after pipeline_run returned: %s", line)
+	case <-time.After(4 * heartbeatInterval):
+	}
+
+	if err := serverInW.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-serveDone; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-scanDone; err != nil {
+		t.Fatal(err)
 	}
 }
 

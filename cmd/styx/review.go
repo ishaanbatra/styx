@@ -47,6 +47,9 @@ func runReviewSynthesized(a *app, ctx context.Context, prog *progress.Tracker, r
 	if err != nil {
 		return "", err
 	}
+	if dec.Degraded {
+		logStatus("review routing degraded: %s", dec.Reason)
+	}
 	if !dec.Parallel {
 		// Single-channel fallback: use raw (undecorated) channel, narrate ourselves.
 		ch, ok := a.channels[dec.Channel]
@@ -57,7 +60,7 @@ func runReviewSynthesized(a *app, ctx context.Context, prog *progress.Tracker, r
 		st := prog.Stage("Reviewing diff (" + dec.Channel + ")")
 		prompt := "Review this diff. Identify BLOCKING/IMPORTANT findings only. Be specific (file:line).\n\n--- DIFF ---\n" + diff
 		resp, err := raw.Send(ctx, channel.Request{Model: dec.Model, Prompt: prompt, WorkingDir: projectPath})
-		_ = a.tracker.Record(ctx, budget.Event{
+		if recordErr := a.tracker.Record(ctx, budget.Event{
 			Channel:   dec.Channel,
 			Verb:      "review",
 			TokensIn:  resp.EstTokensIn,
@@ -66,7 +69,9 @@ func runReviewSynthesized(a *app, ctx context.Context, prog *progress.Tracker, r
 			ErrorKind: errorKindOf(err),
 			Project:   projectID,
 			RunID:     runID,
-		})
+		}); recordErr != nil {
+			logStatus("record review usage failed: %v", recordErr)
+		}
 		if err != nil {
 			st.Fail(err)
 			return resp.Text, err
@@ -100,7 +105,7 @@ func runReviewSynthesized(a *app, ctx context.Context, prog *progress.Tracker, r
 			raw := rawChannel(ch)
 			prompt := fmt.Sprintf("You are reviewing a git diff. Identify bugs, security issues, regressions, missing tests, and architectural concerns. Be specific (file:line). Group findings as BLOCKING / IMPORTANT / NIT.\n\n--- DIFF ---\n%s\n", diff)
 			resp, err := raw.Send(ctx, channel.Request{Model: t.Model, Prompt: prompt, WorkingDir: projectPath})
-			_ = a.tracker.Record(ctx, budget.Event{
+			if recordErr := a.tracker.Record(ctx, budget.Event{
 				Channel:   t.Channel,
 				Verb:      "review",
 				TokensIn:  resp.EstTokensIn,
@@ -109,7 +114,9 @@ func runReviewSynthesized(a *app, ctx context.Context, prog *progress.Tracker, r
 				ErrorKind: errorKindOf(err),
 				Project:   projectID,
 				RunID:     runID,
-			})
+			}); recordErr != nil {
+				logStatus("record review usage (%s) failed: %v", t.Channel, recordErr)
+			}
 			results[i] = result{Target: t, Text: resp.Text, Err: err}
 		}()
 	}

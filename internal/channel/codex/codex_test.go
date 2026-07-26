@@ -90,6 +90,25 @@ func TestSend_MissingBinary(t *testing.T) {
 	}
 }
 
+func TestSend_RateLimitIsClassified(t *testing.T) {
+	fakeagent, err := os.ReadFile(filepath.Join("..", "..", "..", "testdata", "fakeagent"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := fakeCLI(t, string(fakeagent))
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("FAKEAGENT_RATE_LIMIT", "1")
+
+	_, err = New().Send(context.Background(), channel.Request{Prompt: "x"})
+	var classified *channel.ClassifiedError
+	if !errors.As(err, &classified) {
+		t.Fatalf("error = %T %v, want ClassifiedError", err, err)
+	}
+	if classified.Kind != channel.ErrKindRateLimit {
+		t.Errorf("kind = %q, want %q", classified.Kind, channel.ErrKindRateLimit)
+	}
+}
+
 func TestCodexArgs_ExtraRoots(t *testing.T) {
 	got := codexArgs(channel.Request{Prompt: "hi", ExtraRoots: []string{"/a", "/b"}})
 	want := []string{"exec", "--add-dir", "/a", "--add-dir", "/b", "hi"}

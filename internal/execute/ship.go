@@ -63,6 +63,10 @@ func Ship(ctx context.Context, o ShipOptions) (ShipResult, error) {
 		viewCmd.Dir = o.ProjectPath
 		viewOut, viewErr := viewCmd.CombinedOutput()
 		if viewErr != nil {
+			res.MetadataErrors = append(res.MetadataErrors, fmt.Sprintf(
+				"gh pr create: %v (%s); recovery gh pr view: %v",
+				err, strings.TrimSpace(string(out)), viewErr,
+			))
 			return res, nil
 		}
 		res.PRURL = extractPRURL(string(viewOut))

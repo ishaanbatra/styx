@@ -117,7 +117,7 @@ func buildSummarizePrompt(pageURL, body string) string {
 //
 // --max-redirs 0 refuses to follow any redirect: hostBlocked only vets the
 // initial URL, so a page that 302s to a private/loopback/link-local address
-// (e.g. http://169.254.169.254/... or http://localhost:11434/...) would
+// (e.g. a link-local metadata address or a loopback Ollama endpoint) would
 // otherwise bypass the SSRF guard entirely. With -L still set, curl treats a
 // refused redirect as a hard failure (exit 47, "too many redirects") rather
 // than silently returning the redirect target's body, so a redirect always

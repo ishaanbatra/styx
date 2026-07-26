@@ -88,9 +88,9 @@ const dedupeSimilarity = 0.9
 // runLearn wires the production digester (local ollama brain model) and
 // embedder into runLearnDigest.
 func runLearn(ctx context.Context, a *app, store *memory.Store, dryRun bool) error {
-	emb := memory.NewOllamaEmbedder("http://localhost:11434", a.routing.Brain.EmbedModel)
+	emb := memory.NewOllamaEmbedder(a.routing.Ollama.Host, a.routing.Brain.EmbedModel)
 	dig := &learn.Digester{
-		BaseURL:   "http://localhost:11434",
+		BaseURL:   a.routing.Ollama.Host,
 		Model:     a.routing.Brain.Model,
 		KeepAlive: a.routing.Ollama.KeepAlive,
 	}

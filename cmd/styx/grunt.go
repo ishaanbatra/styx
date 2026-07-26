@@ -53,8 +53,9 @@ func cmdOneShot(a *app, verb string, args []string) error {
 	return nil
 }
 
-// sendWithFallback walks the router's primary + fallback chain, recording
-// usage at each attempt. Returns the successful response + the channel that produced it.
+// sendWithFallback walks the router's primary + lazily resolved fallback chain,
+// recording usage at each attempt. Returns the successful response + the channel
+// that produced it.
 // raw, when true, unwraps each channel's progress decorator before sending —
 // used by orchestration callers (e.g. the auto pipeline) that narrate at their
 // own level and must not open a competing progress stage.
@@ -64,35 +65,45 @@ func sendWithFallback(a *app, ctx context.Context, projectID string, req router.
 	if err != nil {
 		return channel.Response{}, router.ChannelModel{}, err
 	}
-	attempts := []router.ChannelModel{{Channel: dec.Channel, Model: dec.Model}}
-	attempts = append(attempts, dec.Fallback...)
+	cursor := dec
+	target := router.ChannelModel{Channel: dec.Channel, Model: dec.Model}
 	var lastErr error
-	for _, t := range attempts {
-		ch, ok := a.channels[t.Channel]
+	for {
+		ch, ok := a.channels[target.Channel]
 		if !ok {
-			lastErr = fmt.Errorf("unknown channel %q in routing", t.Channel)
-			continue
+			lastErr = fmt.Errorf("unknown channel %q in routing", target.Channel)
+		} else {
+			if raw {
+				ch = rawChannel(ch)
+			}
+			cr.Model = target.Model
+			resp, err := ch.Send(ctx, cr)
+			if recordErr := a.tracker.Record(ctx, budget.Event{
+				Channel:   target.Channel,
+				Verb:      req.Verb,
+				TokensIn:  resp.EstTokensIn,
+				TokensOut: resp.EstTokensOut,
+				Success:   err == nil,
+				ErrorKind: errorKindOf(err),
+				Project:   projectID,
+				RunID:     runID,
+			}); recordErr != nil {
+				logStatus("record %s usage failed: %v", req.Verb, recordErr)
+			}
+			if err == nil {
+				return resp, target, nil
+			}
+			logStatus("%s failed (%v); falling back", target.Channel, err)
+			lastErr = err
 		}
-		if raw {
-			ch = rawChannel(ch)
+
+		cursor.Channel = target.Channel
+		cursor.Model = target.Model
+		next, ok := a.router.NextAvailableFallback(ctx, cursor)
+		if !ok {
+			break
 		}
-		cr.Model = t.Model
-		resp, err := ch.Send(ctx, cr)
-		_ = a.tracker.Record(ctx, budget.Event{
-			Channel:   t.Channel,
-			Verb:      req.Verb,
-			TokensIn:  resp.EstTokensIn,
-			TokensOut: resp.EstTokensOut,
-			Success:   err == nil,
-			ErrorKind: errorKindOf(err),
-			Project:   projectID,
-			RunID:     runID,
-		})
-		if err == nil {
-			return resp, t, nil
-		}
-		logStatus("%s failed (%v); falling back", t.Channel, err)
-		lastErr = err
+		target = next
 	}
 	return channel.Response{}, router.ChannelModel{}, fmt.Errorf("all channels failed; last err: %w", lastErr)
 }

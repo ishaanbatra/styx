@@ -13,6 +13,7 @@
 #   FAKEAGENT_STDIN_LOG    consume stdin into this file (stdin piping tests)
 #   FAKEAGENT_EXIT         exit with this code after logging args/stdin
 #   FAKEAGENT_SIGNAL       "1": kill the fake with SIGKILL
+#   FAKEAGENT_RATE_LIMIT   "1": emit a rate-limit error and exit 1
 if [ -n "$FAKEAGENT_ARGS_LOG" ]; then
   echo "$@" >> "$FAKEAGENT_ARGS_LOG"
 fi
@@ -21,6 +22,10 @@ if [ -n "$FAKEAGENT_STDIN_LOG" ]; then
 fi
 if [ "$FAKEAGENT_SIGNAL" = "1" ]; then
   kill -9 $$
+fi
+if [ "$FAKEAGENT_RATE_LIMIT" = "1" ]; then
+  echo "Error: Too Many Requests (429)" >&2
+  exit 1
 fi
 if [ -n "$FAKEAGENT_EXIT" ]; then
   echo "fakeagent forced exit $FAKEAGENT_EXIT" >&2

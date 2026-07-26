@@ -5,7 +5,7 @@ owns:
   - "testdata/**"
   - "eval/**"
   - "e2e/**"
-last_verified: 2026-07-23 # zero-repo REPL guard; 14b hardcode retirement + fallback-element migration
+last_verified: 2026-07-25 # research convergence repair verified
 ---
 
 # Styx Architecture
@@ -42,7 +42,7 @@ argv ──► cmd/styx/main.go (global flags: --quiet --verbose --project --dir
               ├── channel/codex    exec `codex exec`
               ├── channel/agy      exec `agy -p --dangerously-skip-permissions [--model <name>]`
               ├── channel/mlx      exec `mlx_lm.generate` (load → generate → exit)
-              └── channel/ollama   HTTP localhost:11434 (resident daemon; auto-launches the app)
+              └── channel/ollama   configured HTTP endpoint (resident daemon; auto-launches the app)
 ```
 
 Every send is recorded in the budget DB; routing degrades down each rule's
@@ -140,15 +140,22 @@ Shared pieces:
   with `"\n- "`. It is a pure enhancement: any failure (store open, recall) is
   narrated via `logStatus` and yields `""` rather than blocking the launch.
 - `default_routing.go` — the seeded `routing.toml` content (`defaultRoutingTOML`).
-  Its `[ollama]` block defaults chat/brain residency to `keep_alive = "5m"`
-  and leaves startup model preloading off, prioritizing memory headroom for
-  cloud CLI subprocesses; users with spare RAM can opt into longer residency
-  or `preload_models = true`.
+  Its `[ollama]` block leaves `host` blank so `OLLAMA_HOST` and then the
+  built-in loopback endpoint remain the runtime defaults, sets chat/brain
+  residency to `keep_alive = "5m"`, and leaves startup model preloading off,
+  prioritizing memory headroom for cloud CLI subprocesses; users with spare
+  RAM can opt into an explicit endpoint, longer residency, or
+  `preload_models = true`.
 - `internal/onboard` — first-run routing setup called only from
   `ensureFirstRun`'s absent-`routing.toml` branch. It requires stdin, stdout,
-  and stderr TTYs with `CI` and `STYX_NO_WIZARD` both unset; every other path
+  and stderr TTYs with `CI` and `STYX_NO_WIZARD` both unset; its Ollama probe
+  uses the shared host resolver (environment then built-in default, because no
+  routing file exists yet); every other path
   atomically writes `defaultRoutingTOML` byte-for-byte, preserving scripted
-  and e2e behavior. The interactive path probes `claude`/`codex`/`agy` via
+  and e2e behavior. `SeedRouting` reports which branch ran so `ensureFirstRun`
+  can distinguish a completed wizard from the fallback and tell fallback users
+  to review the seeded file and run `styx doctor`. The interactive path probes
+  `claude`/`codex`/`agy` via
   `exec.LookPath` and Ollama via its local `/api/tags` endpoint, preselects a
   `huh` subscription multi-select, and atomically writes a comment-preserving,
   hand-editable tailored routing file. Its pure `TailorRouting` filters or
@@ -161,8 +168,11 @@ Shared pieces:
   interpolation or `sudo`. Routing migrations remain owned exclusively by
   `config.UpgradeRoutingFile` and run afterward unchanged.
 - `grunt.go` — `cmdOneShot` serves grunt/think/explain/summarize/critique;
-  `sendWithFallback` walks the Decision's fallback chain, recording each
-  attempt in the budget DB with a classified error kind.
+  `sendWithFallback` records each attempt in the budget DB with a classified
+  error kind, then resolves the next fallback lazily through
+  `Router.NextAvailableFallback` so every hop rechecks budget caps and the
+  circuit breaker. A failed budget write is narrated without changing the
+  channel result.
 - `doctor.go` — `cmdDoctor` runs model refresh/de-pin migration, preflights
   local CLIs against the brain capability cards, reports whether each CLI runs
   with native resume or styx-maintained continuity, checks distinct configured
@@ -334,7 +344,10 @@ counts in `Response` are `len/4` estimates.
   is a timeout, while the same signal against a live context is an external
   kill (for example jetsam, a user, or a supervisor) and is labeled `killed`.
   On Windows, where POSIX signals are unavailable, a dead context remains the
-  timeout signature. agy is headless-only and always passes
+  timeout signature. Non-signal subprocess failures are classified as `429`
+  when captured stderr contains a case-insensitive rate-limit phrase or a
+  standalone `429` token; this matcher is best-effort pending capture of real
+  provider CLI stderr. agy is headless-only and always passes
   `--dangerously-skip-permissions`.
 - `Write` requests grant autonomous file access: claude prepends
   `--dangerously-skip-permissions`; codex runs `exec --sandbox workspace-write`.
@@ -344,7 +357,8 @@ counts in `Response` are `len/4` estimates.
   passes `-c model_reasoning_effort=<effort>`.
 - Claude one-shot requests keep `--model <alias>` when routed to a class alias
   and pass `--effort <effort>` when `Request.Effort` is set.
-- `ollama` speaks `/api/chat`, pings `/api/tags`, and auto-launches the Ollama
+- `ollama` speaks `/api/chat` at the resolved `[ollama].host`, pings
+  `/api/tags`, and auto-launches the Ollama
   app (`open -a Ollama`, then a 20s poll) only on darwin, gated by a stubable
   package `goos` variable. Off-macOS, a down ollama fails fast with a "start it
   manually" `ClassifiedError` instead of waiting 20s; an already-cancelled
@@ -459,8 +473,9 @@ with Codex fallback before the ordinary
 Complex goal language, deterministic risk flags, or diffs over 50 files /
 2,000 changed lines raise the drafting floor. Both seeded `grunt` rules use
 the same MLX primary with an Ollama 7B fallback. This is runtime-safe when MLX
-is absent: `sendWithFallback` advances on any `Send` error for grunt, while
-the PR microtask ladder advances to its lazily resolved Ollama fallback.
+is absent: `sendWithFallback` advances on any `Send` error for grunt and
+re-resolves each hop against live budget and circuit state, while the PR
+microtask ladder advances to its lazily resolved Ollama fallback.
 `EnsurePRDraftRules` independently appends either missing rule group and
 preserves customized routes. `RewriteSeededMLXPrimaries` promotes only the
 four exact prior Ollama-primary seeded shapes, removes their obsolete burn-in
@@ -479,15 +494,25 @@ stack/failing-test vocabulary. `styx route --explain` prints the full trace via
 Budget/reliability degradation: if the chosen channel's `UsedPct` (max of
 5h/weekly message percentages) ≥ its `cap_pct`, or its failure circuit is open,
 the router walks the fallback chain and marks the Decision `Degraded`.
+Parallel rules apply the same check to each target. An unavailable slot takes
+the first available rule fallback whose channel is not already used by another
+slot; substitutions mark the Decision `Degraded` and name the slot and cause in
+`Reason`. If no non-colliding fallback is available, the configured target is
+kept, but the degraded reason makes that condition visible to review narration.
 Per-channel caps also carry optional `timeout_minutes` for non-interactive
 subprocess sends; unset claude/codex/agy timeouts default to 10 minutes in app
 wiring. `Brain` configures the planned local ollama routing brain and memory
 embedding model. `Ollama` configures chat/brain model residency with
-`keep_alive` (default `"5m"` even when upgraded files have no `[ollama]`
-section) and startup warming with `preload_models` (default `false`); app
-wiring passes the residency string into leaf packages rather than making them
-depend on config. `Conductor` configures the frontier-brain launcher and MCP
-toolbelt (`host`: claude | codex, default claude, selecting the interactive
+`host` and chat/brain model residency with `keep_alive` (default `"5m"` even
+when upgraded files have no `[ollama]` section), plus startup warming with
+`preload_models` (default `false`). `config.ResolveOllamaHost` is the single
+resolution path: a non-empty TOML `host` wins, then `OLLAMA_HOST` (a
+scheme-less `host:port` gains `http://`), then the built-in loopback default.
+The seeded and idempotently upgraded knob is blank so the environment remains
+effective; `config.EnsureOllamaHost` preserves any existing value. App wiring
+passes the resolved endpoint and residency string into leaf packages rather
+than making them depend on config. `Conductor` configures the frontier-brain
+launcher and MCP toolbelt (`host`: claude | codex, default claude, selecting the interactive
 conductor CLI; `ship_gate`: handshake | tty | off, default handshake, controlling
 ship-risk confirmation for `dispatch(risk=ship)` and `pipeline_run auto|ship`;
 `route_gate`: block | audit | off, default block, controlling the host-hook
@@ -807,7 +832,10 @@ exposes `exec`, `resume`, `--json`, `--sandbox`, `--model`, and `--add-dir`).
 creates the thread on first use, seeds fresh/restarted sessions with a project
 role line or last distillation, runs the turn, records real token usage and the
 routed model to the budget log under verb `thread`, maintains rolling summaries
-for plain adapters, and saves the thread store. `Manager.Board *activity.Board`
+for plain adapters, and saves the thread store. Budget-record failures are sent
+to the nil-safe `Manager.Logf` hook; the REPL and conductor wire it to their
+status logger, while callers that omit it retain best-effort behavior.
+`Manager.Board *activity.Board`
 (nil ok) is threaded into the per-dispatch `Runner` as `Board: m.Board, Label:
 BoardLabel(m.ProjectID, name)` so every turn's events land on the shared
 liveness board regardless of whether the caller passed an `onEvent` callback.
@@ -880,7 +908,13 @@ self-improvement digest (`styx learn`, B1 async-dispatch spec). Its schema
 `risk`, `duration_s`, `tokens_in`, `tokens_out`, `error_kind`, `background`,
 `rating`, `note`) records one dispatch-completion row per call, independent
 of the token-counting `usage` table. `RecordOutcome(ctx, Outcome)` appends a
-row. `RateOutcome(ctx, ref, ok, note)` is the single sanctioned mutation: it
+row. The debug, dead-code, map-impact, and cross-repo command pipelines append
+exactly one row after their inputs resolve, including routing blocks, missing
+channels, send failures, safety aborts, and report-write failures. Their
+failure rows carry the classified error kind and use a non-cancelable derivative
+of the run context so a killed or timed-out run can still reach the ledger.
+Tracker-write errors at command send/outcome sites are narrated and remain
+non-fatal. `RateOutcome(ctx, ref, ok, note)` is the single sanctioned mutation: it
 stamps `rating`/`note` onto the most-recent row whose `thread` or `task_id`
 matches `ref` (`ORDER BY id DESC LIMIT 1`), erroring loudly on no match —
 callers rate by handle, not by row id, and get last-dispatch semantics for
@@ -1095,9 +1129,8 @@ automatically.
 **The digest pass** (`runLearnDigest` in `cmd/styx/learn.go`, called by the
 thin production wrapper `runLearn` which wires a real `memory.NewOllamaEmbedder`
 against `a.routing.Brain.EmbedModel` and a `learn.Digester` against
-`a.routing.Brain.Model`, both pointed at `http://localhost:11434` — the same
-literal every other ollama caller in `cmd/styx` uses; there is no shared
-base-URL constant/helper in this codebase). One digest pass is six steps:
+`a.routing.Brain.Model`, both pointed at the resolved
+`a.routing.Ollama.Host`). One digest pass is six steps:
 
 1. **Scorecard** — `learn.Build` over `a.tracker.OutcomesSince(now -
    scorecardWindow)`, same as `--scorecard`.
@@ -1222,13 +1255,19 @@ through the same bounded PR drafter, so test and review checks truthfully
 render as not run; `--no-pr` and `--no-push` skip drafting entirely and stay
 model-free. The resulting title, body, draft flag, and labels flow through
 `execute.Ship`, with the PR URL or a push-skipped/PR-skipped note printed as the
-command result.
+command result. If PR creation was attempted but failed, the pushed branch
+remains a graceful success, but the CLI prints the metadata error and an
+explicit PR-creation-failed result rather than calling it skipped.
 
 `cmd/styx/pr_draft.go` runs `pr.title` and `pr.body` independently through
 `internal/microtask`: primary, at most one lazily resolved fallback, then a
-deterministic static value. Strict JSON decoding, length/shape checks,
+deterministic static value. PR titles use strict JSON directly; PR bodies first
+remove an optional whole-response Markdown code fence and one enclosing
+angle-bracket wrapper, then retain strict decoding. Length/shape checks,
 evidence-grounding, contradiction checks, secret-like text rejection, and
-label allowlisting validate model prose. Every transport attempt writes usage;
+label allowlisting validate model prose. A check with zero attempts renders
+as `not run`, while an attempted failure retains its attempt count. Every
+transport attempt writes usage;
 successful sends remain usage successes even when their prose fails validation,
 so validation cannot open an operational channel breaker. Outcomes separately
 carry validation error kinds plus `verb:<verb>`, `escalated`, and
@@ -1238,9 +1277,15 @@ task reference.
 ## Research (internal/research, internal/brief)
 
 Convergence loop: drafter (agy) drafts, critic (codex) critiques as structured
-`Critique{Blocking, Important, Nits}`, loop revises until converged (no
-blocking/important), oscillation detected by draft-hash comparison, max 6
-rounds. The command routes drafter and critic separately and passes each
+`Critique{Blocking, Important, Nits}`. Only BLOCKING findings gate convergence;
+IMPORTANT findings and nits remain quality signals. The loop also converges when
+the critic repeats the same normalized blocking objections for two consecutive
+rounds, detects draft oscillation by hash comparison, and caps at 6 graded
+drafts without generating an ungraded final revision. Empty, too-short, or
+collapsed revisions retry once, then retain the prior work and end early. Every
+exit selects the graded draft with the fewest blocking findings (then fewest
+important findings, then latest), and the rendered brief preserves unresolved
+critic dissent. The command routes drafter and critic separately and passes each
 decision's model and optional effort through `channel.Request`. `Parse` accepts
 strict JSON, embedded JSON, or keyword sections, and falls back to treating
 garbage as one IMPORTANT finding (never silently converges); parse fallback
@@ -1306,7 +1351,7 @@ the report instead of discarding the sweep. Go code computes the verdict
 without another model call: any BLOCKING finding makes it low-confidence and
 unconfirmed; IMPORTANT-only findings make it medium; clean required reviews
 make it high. Each invoked role records a correlated `budget.Event`, and the
-completed run records a read-risk outcome.
+command records one read-risk outcome on success or failure.
 
 The final `# ultraFerdDebug report` contains the mode, input log paths when
 applicable, the brief, the required raw review(s), and the deterministic
@@ -1355,7 +1400,8 @@ The final report includes warnings, tree-guard results, every deterministic
 status/reference, the Codex response or failure, and raw agy JSON. It is written
 atomically through `brief.WriteReport` under `styx/dead-code/`. Sweep and review
 calls share a run id in budget usage, and completion records a read-risk
-outcome. The pathway has no pipeline lock or resumable state.
+outcome on success or failure. The pathway has no pipeline lock or resumable
+state.
 
 `internal/modeljson.Candidates` is the shared defensive recovery seam used by
 dead-code, map-impact, and cross-repo for strict, fenced, or embedded model
@@ -1395,8 +1441,8 @@ no valid edges skips the review.
 The final report records the classified input, parser/tree warnings, every
 structured edge, the bounded Codex review, and raw agy JSON. `brief.WriteReport`
 writes it atomically under `styx/map-impact/`. Sweep and review share a run id,
-completion records a read-risk outcome, and the pathway has no pipeline lock or
-resumable state.
+completion records a read-risk outcome on success or failure, and the pathway
+has no pipeline lock or resumable state.
 
 ## Cross-repository links (internal/crossrepo, cmd/styx/cross_repo.go)
 
@@ -1428,7 +1474,7 @@ spot-checks the first five producer/consumer links. The final report includes
 all roots, parser warnings, canonical JSON findings, the Codex result or error,
 and raw agy output; `brief.WriteReport` writes it atomically under
 `styx/cross-repo/`. Sweep and review share one run id and the completed command
-records a read-risk outcome.
+records a read-risk outcome on success or failure.
 
 ## Execute (internal/execute)
 
@@ -1445,7 +1491,10 @@ metadata after creation: failures are reported in `MetadataErrors` without
 erasing the created or recovered PR URL. If create reports an existing PR,
 `Ship` recovers its URL with `gh pr view` before applying labels. Both the auto
 pipeline's ship stage and standalone `cmdShip` call this same publication
-boundary; `cmdShip` performs its branch/worktree/ahead preflight first.
+boundary; `cmdShip` performs its branch/worktree/ahead preflight first. A
+failed `gh pr create` still degrades gracefully after the push: recovery with a
+successful `gh pr view` remains silent, while a failed recovery is always
+recorded in `MetadataErrors` rather than swallowed.
 
 ## Attribution (internal/attribution)
 
@@ -1467,7 +1516,7 @@ commits made directly by the conductor carry the styx trailer.
 
 ## Shipgate (internal/shipgate)
 
-Server-side confirmation for ship-risk MCP actions — commit/push/PR — before the MCP server executes them. The gate is isolated from styx business logic (stdlib only) so it holds for any MCP host. Supports three modes: `handshake` (default) relays a single-use token through the brain for user confirmation; `tty` prompts on `/dev/tty` directly, bypassing the brain; `off` allows all actions (scripting). Tokens expire after 10 minutes and are bound to their action — reuse is denied, and a token for one action does not unlock another. See conductor spec §6.
+Server-side confirmation for ship-risk MCP actions — commit/push/PR — before the MCP server executes them. The gate is isolated from styx business logic (stdlib only) so it holds for any MCP host. Supports three modes: `handshake` (default) relays a single-use token through the brain for user confirmation; `tty` prompts on `/dev/tty` directly, bypassing the brain; `off` allows all actions (scripting). Tokens expire after 10 minutes, the handshake message states that TTL, and tokens are bound to their action — reuse is denied, and a token for one action does not unlock another. See conductor spec §6.
 
 ## Route gate — `styx hook` (cmd/styx/hook.go)
 
@@ -1670,6 +1719,11 @@ without a nil check. Calling the emitter writes a
 line via `s.write`, interleaved with (but never colliding with) the eventual
 `tools/call` response — stdout carries JSON-RPC exclusively, so this is the
 only channel for mid-call narration; `logStatus` stays on stderr.
+`pipeline_run` also emits a progress heartbeat every 60 seconds while a
+pipeline is active, preventing host no-progress timeouts during a long silent
+model turn. Heartbeats and research/debug stage narration share one
+mutex-guarded monotonic counter, stop when the handler returns, and honor call
+context cancellation.
 
 **Concurrent `tools/call`, cancellation, and the Serial lane.**
 `tools/call` requests run concurrently, one goroutine per call, tracked by
@@ -1971,9 +2025,12 @@ REPL loop.
   completed research); `review` → `cmdReview(ctx, d.a, nil)`; `intel` →
   `cmdIntel(ctx, d.a, []string{proj.Name})`; `auto` → `cmdAuto(ctx, d.a,
   []string{arg})`; `debug` → `cmdDebug(ctx, d.a, prog, []string{arg})`, then
-  best-effort indexes the newest report; `ship` → `cmdShip(ctx, d.a,
-  []string{arg})`, publishing the cwd branch's committed work through the same
-  validated drafting and execute path as the CLI verb. All six pipeline
+  best-effort indexes the newest report; `ship` → the shared `runShip(ctx, d.a,
+  []string{arg})` helper, publishing the cwd branch's committed work through
+  the same validated drafting and execute path as the CLI verb. The ship
+  result additionally includes `pr_url` (empty when no PR exists) and
+  `metadata_errors` so graceful publication degradation is visible to the MCP
+  caller. All six pipeline
   commands now take the caller's context as their first parameter (CLI paths
   pass `context.Background()`; the REPL
   passes its per-command ctx) — the handler passes its per-call ctx so a
@@ -1997,7 +2054,7 @@ REPL loop.
   `target.Resolve`; `managerForProject` binds an already-resolved project
   for the research/debug indexing step. On success returns `{pipeline, done:
   true, note}` pointing at `styx/research/`, `styx/debug/`, and `styx/plans/` for
-  artifacts.
+  artifacts; the ship result also carries `{pr_url, metadata_errors}`.
 - `rate_dispatch(thread_or_task, ok, note?)` — stamps a rating onto the
   **most recent matching outcome row** (by thread name or background task
   id) via `(*budget.Tracker).RateOutcome`, feeding the future `styx learn`

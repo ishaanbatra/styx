@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -64,6 +65,8 @@ const (
 	ErrKindOther       ErrorKindLabel = "other"
 )
 
+var standalone429 = regexp.MustCompile(`(^|[^[:alnum:]_])429($|[^[:alnum:]_])`)
+
 // ClassifiedError lets channels emit a structured error kind.
 type ClassifiedError struct {
 	Kind ErrorKindLabel
@@ -94,10 +97,33 @@ func ClassifyExecError(ctx context.Context, err error, cliName string) error {
 		if KilledBySignal(ee) {
 			return &ClassifiedError{Kind: ErrKindKilled, Err: err}
 		}
-		return &ClassifiedError{Kind: ErrKindOther, Err: fmt.Errorf("%s exited %d: %s", cliName, ee.ExitCode(), strings.TrimSpace(string(ee.Stderr)))}
+		stderr := strings.TrimSpace(string(ee.Stderr))
+		exitErr := fmt.Errorf("%s exited %d: %s", cliName, ee.ExitCode(), stderr)
+		if looksRateLimited(stderr) {
+			return &ClassifiedError{Kind: ErrKindRateLimit, Err: exitErr}
+		}
+		return &ClassifiedError{Kind: ErrKindOther, Err: exitErr}
 	}
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		return &ClassifiedError{Kind: ErrKindTimeout, Err: err}
 	}
 	return &ClassifiedError{Kind: ErrKindOther, Err: err}
+}
+
+// looksRateLimited is a best-effort matcher pending capture of real CLI stderr
+// from each provider.
+func looksRateLimited(stderr string) bool {
+	lower := strings.ToLower(stderr)
+	for _, phrase := range []string{
+		"rate limit",
+		"rate-limit",
+		"too many requests",
+		"quota exceeded",
+		"usage limit",
+	} {
+		if strings.Contains(lower, phrase) {
+			return true
+		}
+	}
+	return standalone429.MatchString(lower)
 }

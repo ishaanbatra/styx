@@ -1,6 +1,6 @@
 // Package research implements the deep-research convergence loop:
 // drafter (agy) + critic (codex) iterating until critic returns no
-// BLOCKING/IMPORTANT findings or 6 rounds elapse.
+// BLOCKING findings or 6 rounds elapse.
 package research
 
 import (
@@ -8,6 +8,7 @@ import (
 	"errors"
 	"regexp"
 	"strings"
+	"unicode"
 )
 
 // ErrDegraded reports that Parse had to preserve unstructured input as one
@@ -21,10 +22,63 @@ type Critique struct {
 	Nits      []string `json:"nits"`
 }
 
-// Converged returns true when there are no blocking or important findings.
-// Nits are non-blocking and do not prevent convergence.
+// Converged reports that the critic found no BLOCKING defect. Important
+// findings and nits are quality signal, not gates: a draft with correct facts
+// converges even if the critic still wants more depth.
 func (c Critique) Converged() bool {
-	return len(c.Blocking) == 0 && len(c.Important) == 0
+	return len(c.Blocking) == 0
+}
+
+const stallRounds = 2 // consecutive critiques with no progress and no new material
+
+// stalled reports that the last stallRounds critiques neither reduced the
+// blocking count nor raised material the previous critique had not already
+// raised — the critic is restating, so the loop cannot make further progress.
+func stalled(cs []Critique) bool {
+	if len(cs) < stallRounds+1 {
+		return false
+	}
+	for i := len(cs) - stallRounds; i < len(cs); i++ {
+		if len(cs[i].Blocking) < len(cs[i-1].Blocking) {
+			return false // still improving
+		}
+		prev := keySet(cs[i-1].Blocking)
+		for _, f := range cs[i].Blocking {
+			if _, ok := prev[findingKey(f)]; !ok {
+				return false // new material (covers escalation: count rose)
+			}
+		}
+	}
+	return true
+}
+
+// findingKey normalizes a finding for repeat detection: lowercase, drop the
+// "— RESOLVED BY: ..." tail (the critic may rephrase the remedy), collapse
+// whitespace, strip leading bullets/punctuation, truncate to 80 runes.
+func findingKey(s string) string {
+	s = strings.ToLower(s)
+	if i := strings.Index(s, "resolved by:"); i >= 0 {
+		s = strings.TrimRightFunc(s[:i], func(r rune) bool {
+			return unicode.IsSpace(r) || unicode.IsPunct(r) || r == '•'
+		})
+	}
+	s = strings.TrimLeftFunc(s, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsPunct(r) || r == '•'
+	})
+	s = strings.Join(strings.Fields(s), " ")
+	runes := []rune(s)
+	if len(runes) > 80 {
+		s = string(runes[:80])
+	}
+	return s
+}
+
+func keySet(fs []string) map[string]struct{} {
+	keys := make(map[string]struct{}, len(fs))
+	for _, f := range fs {
+		keys[findingKey(f)] = struct{}{}
+	}
+	return keys
 }
 
 // Parse handles three formats in order:

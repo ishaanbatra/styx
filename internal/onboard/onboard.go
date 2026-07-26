@@ -11,6 +11,8 @@ import (
 
 	"github.com/charmbracelet/huh"
 	"github.com/mattn/go-isatty"
+
+	"github.com/ishaanbatra/styx/internal/config"
 )
 
 const (
@@ -24,10 +26,11 @@ type detection struct {
 }
 
 // SeedRouting runs the terminal wizard when it is safe to interact, otherwise
-// it atomically writes the unchanged default routing configuration.
-func SeedRouting(path, defaultContent string) error {
+// it atomically writes the unchanged default routing configuration. The
+// returned bool reports whether the wizard branch ran.
+func SeedRouting(path, defaultContent string) (ranWizard bool, err error) {
 	if !wizardAllowed() {
-		return atomicWrite(path, []byte(defaultContent), 0o644)
+		return false, atomicWrite(path, []byte(defaultContent), 0o644)
 	}
 
 	detected := detectChannels()
@@ -44,7 +47,7 @@ func SeedRouting(path, defaultContent string) error {
 			).
 			Value(&selected),
 	)).Run(); err != nil {
-		return fmt.Errorf("run first-run wizard: %w", err)
+		return true, fmt.Errorf("run first-run wizard: %w", err)
 	}
 
 	active := make(Subscriptions)
@@ -64,13 +67,13 @@ func SeedRouting(path, defaultContent string) error {
 
 	tailored, err := TailorRouting(defaultContent, active)
 	if err != nil {
-		return err
+		return true, err
 	}
 	if err := atomicWrite(path, []byte(tailored), 0o644); err != nil {
-		return fmt.Errorf("write tailored routing config: %w", err)
+		return true, fmt.Errorf("write tailored routing config: %w", err)
 	}
 	fmt.Fprintf(os.Stderr, "Routing saved to %s. Next, run `styx doctor`.\n", path)
-	return nil
+	return true, nil
 }
 
 func wizardAllowed() bool {
@@ -108,7 +111,7 @@ func detectChannels() detection {
 func ollamaReachable() bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://localhost:11434/api/tags", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, config.ResolveOllamaHost("")+"/api/tags", nil)
 	if err != nil {
 		return false
 	}

@@ -387,6 +387,84 @@ exit 1
 	}
 }
 
+func TestShipSurfacesPRCreateAndRecoveryFailure(t *testing.T) {
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gh := `#!/bin/sh
+if [ "$1 $2" = "pr create" ]; then
+  echo "GitHub is unavailable" >&2
+  exit 1
+fi
+if [ "$1 $2" = "pr view" ]; then
+  echo "recovery lookup failed" >&2
+  exit 2
+fi
+exit 1
+`
+	if err := os.WriteFile(filepath.Join(bin, "gh"), []byte(gh), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+
+	res, err := Ship(context.Background(), ShipOptions{
+		ProjectPath: t.TempDir(), Branch: "styx/outage", PRTitle: "Title", PRBody: "Body",
+	})
+	if err != nil {
+		t.Fatalf("Ship() error = %v, want graceful success", err)
+	}
+	if !res.Pushed {
+		t.Fatalf("Ship() result = %+v, want Pushed=true", res)
+	}
+	if res.PRURL != "" {
+		t.Fatalf("Ship() PRURL = %q, want empty", res.PRURL)
+	}
+	if len(res.MetadataErrors) != 1 {
+		t.Fatalf("Ship() MetadataErrors = %v, want one create failure", res.MetadataErrors)
+	}
+	for _, want := range []string{"gh pr create", "GitHub is unavailable", "recovery gh pr view"} {
+		if !strings.Contains(res.MetadataErrors[0], want) {
+			t.Errorf("Ship() metadata error = %q, want substring %q", res.MetadataErrors[0], want)
+		}
+	}
+}
+
+func TestShipRecoversExistingPRWithoutCreateMetadataError(t *testing.T) {
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gh := `#!/bin/sh
+if [ "$1 $2" = "pr create" ]; then
+  echo "a pull request already exists" >&2
+  exit 1
+fi
+if [ "$1 $2" = "pr view" ]; then
+  echo "https://github.com/acme/repo/pull/9"
+  exit 0
+fi
+exit 1
+`
+	if err := os.WriteFile(filepath.Join(bin, "gh"), []byte(gh), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+
+	res, err := Ship(context.Background(), ShipOptions{
+		ProjectPath: t.TempDir(), Branch: "styx/resumed", PRTitle: "Title", PRBody: "Body",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.PRURL != "https://github.com/acme/repo/pull/9" {
+		t.Fatalf("Ship() result = %+v, want recovered PR URL", res)
+	}
+	if len(res.MetadataErrors) != 0 {
+		t.Fatalf("Ship() MetadataErrors = %v, want silent create recovery", res.MetadataErrors)
+	}
+}
+
 func TestShipRecoversExistingURLAndKeepsItOnLabelFailure(t *testing.T) {
 	bin := t.TempDir()
 	if err := os.WriteFile(filepath.Join(bin, "git"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {

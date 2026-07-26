@@ -17,6 +17,7 @@ import (
 )
 
 func TestDefaultRouting_NoVersionPins(t *testing.T) {
+	t.Setenv("OLLAMA_HOST", "")
 	dir := t.TempDir()
 	path := filepath.Join(dir, "routing.toml")
 	if err := os.WriteFile(path, []byte(defaultRoutingTOML), 0o644); err != nil {
@@ -72,10 +73,10 @@ func TestDefaultRouting_NoVersionPins(t *testing.T) {
 	if r.Models.RefreshIntervalHours == 0 {
 		t.Error("seeded routing missing [models] (defaults not applied?)")
 	}
-	if r.Ollama.KeepAlive != "5m" || r.Ollama.PreloadModels {
-		t.Errorf("seeded ollama policy = %+v, want keep_alive 5m with preload disabled", r.Ollama)
+	if r.Ollama.Host != "http://localhost:11434" || r.Ollama.KeepAlive != "5m" || r.Ollama.PreloadModels {
+		t.Errorf("seeded ollama policy = %+v, want default host, keep_alive 5m, and preload disabled", r.Ollama)
 	}
-	for _, want := range []string{`[ollama]`, `keep_alive = "5m"`, `preload_models = false`} {
+	for _, want := range []string{`[ollama]`, `host = ""`, `keep_alive = "5m"`, `preload_models = false`} {
 		if !strings.Contains(defaultRoutingTOML, want) {
 			t.Errorf("seeded routing missing %q", want)
 		}
@@ -299,5 +300,73 @@ func TestGruntMissingMLXFallsBackWithinCall(t *testing.T) {
 	}
 	if ollama.last.Model != "qwen2.5-coder:7b" {
 		t.Errorf("Ollama request model = %q", ollama.last.Model)
+	}
+}
+
+type oneShotFallbackChannel struct {
+	err   error
+	calls int
+}
+
+func (c *oneShotFallbackChannel) Name() string { return "one-shot-fallback-test" }
+
+func (c *oneShotFallbackChannel) BudgetState(context.Context) (channel.Budget, error) {
+	return channel.Budget{}, nil
+}
+
+func (c *oneShotFallbackChannel) Send(context.Context, channel.Request) (channel.Response, error) {
+	c.calls++
+	if c.err != nil {
+		return channel.Response{}, c.err
+	}
+	return channel.Response{Text: "ok"}, nil
+}
+
+type oneShotFallbackBreaker map[string]bool
+
+func (b oneShotFallbackBreaker) Broken(_ context.Context, channel string) bool {
+	return b[channel]
+}
+
+func TestSendWithFallbackSkipsCircuitOpenHop(t *testing.T) {
+	dir := t.TempDir()
+	tracker, err := budget.New(filepath.Join(dir, "usage.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tracker.Close() })
+
+	primary := &oneShotFallbackChannel{err: os.ErrNotExist}
+	firstFallback := &oneShotFallbackChannel{err: os.ErrInvalid}
+	blocked := &oneShotFallbackChannel{}
+	final := &oneShotFallbackChannel{}
+	r := router.FromConfig(config.Routing{Rules: []config.Rule{{
+		Verb:     "grunt",
+		Use:      "ollama:primary",
+		Fallback: []string{"codex:first", "claude:haiku", "agy:final"},
+	}}}, tracker)
+	r.Breaker = oneShotFallbackBreaker{"claude": true}
+	a := &app{
+		router:  r,
+		tracker: tracker,
+		channels: map[string]channel.Channel{
+			"ollama": primary,
+			"codex":  firstFallback,
+			"claude": blocked,
+			"agy":    final,
+		},
+	}
+
+	resp, picked, err := sendWithFallback(a, context.Background(), "test-project",
+		router.Request{Verb: "grunt"}, channel.Request{Prompt: "say ok"}, true)
+	if err != nil {
+		t.Fatalf("available fallback after circuit-open hop must succeed: %v", err)
+	}
+	if picked.Channel != "agy" || resp.Text != "ok" {
+		t.Fatalf("fallback response=%+v picked=%+v", resp, picked)
+	}
+	if primary.calls != 1 || firstFallback.calls != 1 || blocked.calls != 0 || final.calls != 1 {
+		t.Fatalf("primary/first/blocked/final calls = %d/%d/%d/%d, want 1/1/0/1",
+			primary.calls, firstFallback.calls, blocked.calls, final.calls)
 	}
 }

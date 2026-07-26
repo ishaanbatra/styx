@@ -193,6 +193,22 @@ func TestCmdDeadCodeTreeGuard(t *testing.T) {
 	}
 }
 
+func TestCmdDeadCodeRecordsFailedOutcomeAfterCancellation(t *testing.T) {
+	fx := newDeadCodeFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	fx.sweep.onSend = cancel
+	fx.sweep.sendErr = &channel.ClassifiedError{Kind: channel.ErrKindKilled, Err: context.Canceled}
+
+	err := cmdDeadCode(ctx, fx.a, progress.Quiet(), nil)
+	if err == nil || !strings.Contains(err.Error(), "run dead-code") {
+		t.Fatalf("error = %v, want failed dead-code run", err)
+	}
+	outcome := latestTestOutcome(t, fx.a.tracker)
+	if outcome.CLI != "dead-code" || outcome.ErrorKind != "killed" {
+		t.Fatalf("failed outcome = %+v", outcome)
+	}
+}
+
 func TestCmdDeadCodeFakeAgentReceivesStructuredPinnedSweep(t *testing.T) {
 	fakeSrc, err := filepath.Abs("../../testdata/fakeagent")
 	if err != nil {

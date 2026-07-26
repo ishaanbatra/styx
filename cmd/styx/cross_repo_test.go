@@ -284,6 +284,10 @@ func TestCmdCrossRepoFakeAgentMountsAndExtraRootMutationGuard(t *testing.T) {
 				if !strings.Contains(string(body), "SAFETY ABORT") || !strings.Contains(string(body), fx.extras[0]) || !strings.Contains(string(body), "agy-stray.txt") {
 					t.Fatalf("extra-root mutation warning missing:\n%s", body)
 				}
+				outcome := latestTestOutcome(t, fx.a.tracker)
+				if outcome.CLI != "cross-repo" || outcome.ErrorKind != "other" {
+					t.Fatalf("failed outcome = %+v", outcome)
+				}
 			} else if err != nil {
 				t.Fatal(err)
 			}

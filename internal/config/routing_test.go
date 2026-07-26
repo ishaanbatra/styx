@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -200,7 +201,7 @@ func defaultBrainForTest() BrainConfig {
 }
 
 func defaultOllamaForTest() OllamaConfig {
-	return OllamaConfig{KeepAlive: "5m"}
+	return OllamaConfig{Host: ResolveOllamaHost(""), KeepAlive: "5m"}
 }
 
 func defaultMemoryForTest() MemoryConfig {
@@ -306,6 +307,7 @@ func TestWatchDefaults(t *testing.T) {
 }
 
 func TestOllamaConfig(t *testing.T) {
+	t.Setenv("OLLAMA_HOST", "")
 	tests := []struct {
 		name    string
 		content string
@@ -314,15 +316,16 @@ func TestOllamaConfig(t *testing.T) {
 		{
 			name:    "absent section uses memory-conscious defaults",
 			content: "[budget]\nclaude.cap_pct = 80\n",
-			want:    OllamaConfig{KeepAlive: "5m", PreloadModels: false},
+			want:    OllamaConfig{Host: "http://localhost:11434", KeepAlive: "5m", PreloadModels: false},
 		},
 		{
 			name: "explicit values are honored",
 			content: `[ollama]
+host = "https://ollama.example:443"
 keep_alive = "17m"
 preload_models = true
 `,
-			want: OllamaConfig{KeepAlive: "17m", PreloadModels: true},
+			want: OllamaConfig{Host: "https://ollama.example:443", KeepAlive: "17m", PreloadModels: true},
 		},
 	}
 	for _, tt := range tests {
@@ -337,6 +340,56 @@ preload_models = true
 			}
 			if diff := cmp.Diff(tt.want, got.Ollama); diff != "" {
 				t.Errorf("ollama config mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestOllamaHostPrecedence(t *testing.T) {
+	tests := []struct {
+		name     string
+		explicit string
+		env      string
+		want     string
+	}{
+		{
+			name:     "explicit TOML wins over environment",
+			explicit: "https://routing.example:11434",
+			env:      "env.example:22434",
+			want:     "https://routing.example:11434",
+		},
+		{
+			name: "scheme-less environment gets HTTP scheme",
+			env:  "env.example:22434",
+			want: "http://env.example:22434",
+		},
+		{
+			name: "environment URL preserves scheme",
+			env:  "https://env.example:443",
+			want: "https://env.example:443",
+		},
+		{
+			name: "built-in default is last",
+			want: "http://localhost:11434",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("OLLAMA_HOST", tt.env)
+			content := "[ollama]\n"
+			if tt.explicit != "" {
+				content += "host = " + strconv.Quote(tt.explicit) + "\n"
+			}
+			path := filepath.Join(t.TempDir(), "routing.toml")
+			if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			got, err := LoadRoutingFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Ollama.Host != tt.want {
+				t.Errorf("host = %q, want %q", got.Ollama.Host, tt.want)
 			}
 		})
 	}

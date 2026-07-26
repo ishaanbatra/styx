@@ -21,6 +21,12 @@ type shipCLIArgs struct {
 	Goal       string
 }
 
+type shipRunResult struct {
+	execute.ShipResult
+	Branch string
+	NoPR   bool
+}
+
 func parseShipArgs(args []string) (shipCLIArgs, error) {
 	var parsed shipCLIArgs
 	goal := make([]string, 0, len(args))
@@ -51,17 +57,40 @@ func parseShipArgs(args []string) (shipCLIArgs, error) {
 // cmdShip publishes the current branch's already-committed work. Unlike auto,
 // it does not create or modify commits and has no resumable pipeline state.
 func cmdShip(ctx context.Context, a *app, args []string) error {
+	run, err := runShip(ctx, a, args)
+	if err != nil {
+		return err
+	}
+	for _, metadataErr := range run.MetadataErrors {
+		logStatus("PR metadata warning: %s", metadataErr)
+	}
+	switch {
+	case run.PRURL != "":
+		fmt.Fprintln(os.Stdout, run.PRURL)
+	case !run.Pushed:
+		fmt.Fprintf(os.Stdout, "Committed work on %s is ready; push skipped.\n", run.Branch)
+	case hasPRCreateError(run.MetadataErrors):
+		fmt.Fprintf(os.Stdout, "Pushed %s; PR creation FAILED — no PR exists (see error above).\n", run.Branch)
+	case run.NoPR:
+		fmt.Fprintf(os.Stdout, "Pushed %s; PR creation skipped.\n", run.Branch)
+	default:
+		fmt.Fprintf(os.Stdout, "Pushed %s; PR creation returned no URL.\n", run.Branch)
+	}
+	return nil
+}
+
+func runShip(ctx context.Context, a *app, args []string) (shipRunResult, error) {
 	parsed, err := parseShipArgs(args)
 	if err != nil {
-		return fmt.Errorf("parse ship arguments: %w", err)
+		return shipRunResult{}, fmt.Errorf("parse ship arguments: %w", err)
 	}
 	proj, err := resolveGlobalTarget("")
 	if err != nil {
-		return fmt.Errorf("resolve ship project: %w", err)
+		return shipRunResult{}, fmt.Errorf("resolve ship project: %w", err)
 	}
 	branch, err := shipPreflight(ctx, proj, parsed.BaseBranch)
 	if err != nil {
-		return err
+		return shipRunResult{}, err
 	}
 
 	opts := execute.ShipOptions{
@@ -84,20 +113,18 @@ func cmdShip(ctx context.Context, a *app, args []string) error {
 	logStatus("shipping committed work from %s", branch)
 	res, err := execute.Ship(ctx, opts)
 	if err != nil {
-		return fmt.Errorf("ship branch %s: %w", branch, err)
+		return shipRunResult{}, fmt.Errorf("ship branch %s: %w", branch, err)
 	}
-	for _, metadataErr := range res.MetadataErrors {
-		logStatus("PR metadata warning: %s", metadataErr)
+	return shipRunResult{ShipResult: res, Branch: branch, NoPR: parsed.NoPR}, nil
+}
+
+func hasPRCreateError(metadataErrors []string) bool {
+	for _, metadataErr := range metadataErrors {
+		if strings.HasPrefix(metadataErr, "gh pr create:") {
+			return true
+		}
 	}
-	switch {
-	case res.PRURL != "":
-		fmt.Fprintln(os.Stdout, res.PRURL)
-	case res.Pushed:
-		fmt.Fprintf(os.Stdout, "Pushed %s; PR creation skipped.\n", branch)
-	default:
-		fmt.Fprintf(os.Stdout, "Committed work on %s is ready; push skipped.\n", branch)
-	}
-	return nil
+	return false
 }
 
 func shipPreflight(ctx context.Context, proj project.Project, requestedBase string) (string, error) {

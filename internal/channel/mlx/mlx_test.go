@@ -110,6 +110,16 @@ func TestSendNonZeroExitIsClassified(t *testing.T) {
 	}
 }
 
+func TestSendRateLimitIsClassified(t *testing.T) {
+	installFakeMLX(t)
+	t.Setenv("FAKEAGENT_RATE_LIMIT", "1")
+	c := New()
+	c.stderr = &bytes.Buffer{}
+
+	_, err := c.Send(context.Background(), channel.Request{Prompt: "hi"})
+	assertKind(t, err, channel.ErrKindRateLimit)
+}
+
 func TestSendSignalKillIsClassified(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX signals are unavailable on Windows")
