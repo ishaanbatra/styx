@@ -25,13 +25,16 @@ import (
 	"github.com/ishaanbatra/styx/internal/pipeline"
 )
 
-// Task states. queued|running are "live"; done|error|orphaned are terminal
-// and stay visible until claimed via collect.
+// Task states. queued|running are "live"; done|error|timeout|orphaned are
+// terminal and stay visible until claimed via collect. timeout is distinct
+// from error because its recovery differs: the agent's session survives a
+// timeout kill, so dispatching to the same thread resumes the work.
 const (
 	taskQueued   = "queued"
 	taskRunning  = "running"
 	taskDone     = "done"
 	taskError    = "error"
+	taskTimeout  = "timeout"
 	taskOrphaned = "orphaned"
 )
 
@@ -49,17 +52,19 @@ type taskSpec struct {
 // bgTask is one background dispatch. Fields are guarded by the registry
 // mutex; Get/Snapshot hand out copies.
 type bgTask struct {
-	ID           string // t1, t2, … monotonic within a server lifetime (o<n> for adopted orphans)
-	RunID        string // collision-free id used for the state file name
-	Spec         taskSpec
-	State        string
-	QueuedBehind string // blocking task id ("" = waiting on capacity, or not queued)
-	Created      time.Time
-	Started      time.Time
-	Finished     time.Time
-	Result       map[string]any
-	Err          string
-	Claimed      bool
+	ID               string // t1, t2, … monotonic within a server lifetime (o<n> for adopted orphans)
+	RunID            string // collision-free id used for the state file name
+	Spec             taskSpec
+	State            string
+	QueuedBehind     string // blocking task id ("" = waiting on capacity, or not queued)
+	Created          time.Time
+	Started          time.Time
+	Finished         time.Time
+	Result           map[string]any
+	Err              string
+	TimeoutPhase     string // spawn|stall|deadline when State is timeout; keys the collect note
+	TimeoutSawOutput bool   // output was seen before the kill completed (spawn evidence)
+	Claimed          bool
 
 	run func(context.Context, string) (map[string]any, error)
 }
@@ -207,7 +212,12 @@ func (r *taskRegistry) execute(t *bgTask) {
 	if err != nil {
 		t.State = taskError
 		t.Err = err.Error()
-		logStatus("task %s failed: %v", t.ID, err)
+		if te, ok := agent.AsTimeout(err); ok {
+			t.State = taskTimeout
+			t.TimeoutPhase = string(te.Phase)
+			t.TimeoutSawOutput = te.SawOutput
+		}
+		logStatus("task %s %s: %v", t.ID, t.State, err)
 	} else {
 		t.State = taskDone
 		t.Result = res
@@ -367,20 +377,22 @@ func (r *taskRegistry) persistLocked(t *bgTask) {
 // — orphan reporting after a dead server — never for resumption: results are
 // in-memory only, so an uncollected finish is a reported loss.
 type taskFile struct {
-	RunID     string    `json:"run_id"`
-	ID        string    `json:"id"`
-	State     string    `json:"state"`
-	Project   string    `json:"project"`
-	ProjectID string    `json:"project_id"`
-	Thread    string    `json:"thread"`
-	CLI       string    `json:"cli"`
-	Model     string    `json:"model"`
-	Risk      string    `json:"risk"`
-	Created   time.Time `json:"created"`
-	Started   time.Time `json:"started,omitempty"`
-	Finished  time.Time `json:"finished,omitempty"`
-	Err       string    `json:"error,omitempty"`
-	Claimed   bool      `json:"claimed"`
+	RunID            string    `json:"run_id"`
+	ID               string    `json:"id"`
+	State            string    `json:"state"`
+	Project          string    `json:"project"`
+	ProjectID        string    `json:"project_id"`
+	Thread           string    `json:"thread"`
+	CLI              string    `json:"cli"`
+	Model            string    `json:"model"`
+	Risk             string    `json:"risk"`
+	Created          time.Time `json:"created"`
+	Started          time.Time `json:"started,omitempty"`
+	Finished         time.Time `json:"finished,omitempty"`
+	Err              string    `json:"error,omitempty"`
+	TimeoutPhase     string    `json:"timeout_phase,omitempty"`
+	TimeoutSawOutput bool      `json:"timeout_saw_output,omitempty"`
+	Claimed          bool      `json:"claimed"`
 }
 
 // writeTaskFile mirrors one task to <dir>/<run-id>.json (atomic tmp+rename).
@@ -391,7 +403,8 @@ func writeTaskFile(dir string, t *bgTask) {
 		Project: t.Spec.Project, ProjectID: t.Spec.ProjectID, Thread: t.Spec.Thread,
 		CLI: t.Spec.CLI, Model: t.Spec.Model, Risk: t.Spec.Risk,
 		Created: t.Created, Started: t.Started, Finished: t.Finished,
-		Err: t.Err, Claimed: t.Claimed,
+		Err: t.Err, TimeoutPhase: t.TimeoutPhase, TimeoutSawOutput: t.TimeoutSawOutput,
+		Claimed: t.Claimed,
 	}
 	b, err := json.MarshalIndent(tf, "", "  ")
 	if err != nil {
@@ -409,12 +422,13 @@ func writeTaskFile(dir string, t *bgTask) {
 	}
 }
 
-// adoptOrphanedTaskFiles scans dir at server start: every UNCLAIMED file from
-// a previous lifetime — whatever its state — is a loss (queued/running died
-// with the server; done/error results lived only in that server's memory).
-// Each is flipped to orphaned on disk and returned for adoption. Claimed
-// files finished more than maxClaimedAge ago are pruned. Best-effort
-// throughout: unreadable files are narrated and skipped.
+// adoptOrphanedTaskFiles scans dir at server start: an unclaimed file from a
+// previous lifetime is a loss (queued/running died with the server;
+// done/error results lived only in that server's memory) and is flipped to
+// orphaned on disk — EXCEPT timeout tasks, whose collect payload is fully
+// on disk and survives the restart as-is. Everything unclaimed is returned
+// for adoption. Claimed files finished more than maxClaimedAge ago are
+// pruned. Best-effort throughout: unreadable files are narrated and skipped.
 //
 // Deviation from the task brief: the brief's on-disk orphan-flip write
 // (MarshalIndent/WriteFile/Rename) swallowed its errors. That violates the
@@ -455,6 +469,14 @@ func adoptOrphanedTaskFiles(dir string, maxClaimedAge time.Duration) []taskFile 
 			}
 			continue
 		}
+		if tf.State == taskTimeout {
+			// A timeout task carries everything collect needs on disk (state,
+			// error, phase) — no in-memory result was lost, so it survives the
+			// restart as-is instead of degrading to orphaned; the ⏱ status and
+			// resume guidance stay intact.
+			orphans = append(orphans, tf)
+			continue
+		}
 		prior := tf.State
 		tf.State = taskOrphaned
 		if tf.Err == "" || prior == taskQueued || prior == taskRunning || prior == taskDone {
@@ -476,8 +498,9 @@ func adoptOrphanedTaskFiles(dir string, maxClaimedAge time.Duration) []taskFile 
 	return orphans
 }
 
-// adoptOrphans inserts prior-lifetime orphans as o1, o2, … entries so
-// collect and the piggyback line report them. Claiming persists to their
+// adoptOrphans inserts prior-lifetime tasks as o1, o2, … entries so collect
+// and the piggyback line report them: orphan-flipped losses stay orphaned,
+// timeout tasks keep their state and phase. Claiming persists to their
 // original run-id file.
 func (r *taskRegistry) adoptOrphans(files []taskFile) {
 	r.mu.Lock()
@@ -488,8 +511,9 @@ func (r *taskRegistry) adoptOrphans(files []taskFile) {
 			ID: id, RunID: tf.RunID,
 			Spec: taskSpec{Project: tf.Project, ProjectID: tf.ProjectID, Thread: tf.Thread,
 				CLI: tf.CLI, Model: tf.Model, Risk: tf.Risk},
-			State: taskOrphaned, Created: tf.Created, Started: tf.Started,
+			State: tf.State, Created: tf.Created, Started: tf.Started,
 			Finished: tf.Finished, Err: tf.Err,
+			TimeoutPhase: tf.TimeoutPhase, TimeoutSawOutput: tf.TimeoutSawOutput,
 		}
 		r.tasks[id] = t
 		r.order = append(r.order, id)

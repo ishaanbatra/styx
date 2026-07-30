@@ -948,3 +948,27 @@ func TestEnsureWatchSection(t *testing.T) {
 		t.Fatal("a config already carrying a [watch] section must be left alone")
 	}
 }
+
+// TestEnsureTurnLimitDocs: the per-CLI time-limit documentation block lands
+// inside an existing [budget] section exactly once, and a file that already
+// mentions turn_timeout_minutes (commented or set) is left untouched.
+func TestEnsureTurnLimitDocs(t *testing.T) {
+	in := "[budget]\nclaude.cap_pct = 80\nollama.cap_pct = 0\n\n[ollama]\nhost = \"\"\n"
+	out, injected := EnsureTurnLimitDocs(in)
+	if !injected {
+		t.Fatal("want injection into [budget]")
+	}
+	if !strings.Contains(out, "turn_timeout_minutes") || !strings.Contains(out, "stall_minutes") {
+		t.Fatalf("comment block missing: %q", out)
+	}
+	if strings.Index(out, "turn_timeout_minutes") > strings.Index(out, "[ollama]") {
+		t.Fatal("block must land inside [budget], before the next section")
+	}
+	if again, injected2 := EnsureTurnLimitDocs(out); injected2 || again != out {
+		t.Fatal("must be idempotent")
+	}
+	set := "[budget]\nclaude.turn_timeout_minutes = 90\n"
+	if _, injected3 := EnsureTurnLimitDocs(set); injected3 {
+		t.Fatal("existing key must suppress injection")
+	}
+}

@@ -14,6 +14,26 @@
 #   FAKEAGENT_EXIT         exit with this code after logging args/stdin
 #   FAKEAGENT_SIGNAL       "1": kill the fake with SIGKILL
 #   FAKEAGENT_RATE_LIMIT   "1": emit a rate-limit error and exit 1
+#   FAKEAGENT_STALL        sleep N seconds after the init event, before the
+#                          rest of the stream (stall-watchdog tests)
+#   FAKEAGENT_CHATTER      emit N unparseable {"type":"noise"} lines at 0.1s
+#                          intervals after the init event (liveness tests:
+#                          output that is not a protocol event, like codex
+#                          deltas, must still count as life)
+#   FAKEAGENT_LINGER       sleep N seconds after the result event, before
+#                          exiting (result-disarms-stall tests)
+#   FAKEAGENT_TRAP_TERM    "1": ignore SIGTERM (graceful-kill escalation and
+#                          late-output tests)
+#   FAKEAGENT_CHILD_PIDFILE spawn a SIGTERM-ignoring background child (sleep 60)
+#                          in this process group and write its pid here
+#                          (process-tree kill tests)
+if [ "$FAKEAGENT_TRAP_TERM" = "1" ]; then
+  trap '' TERM
+fi
+if [ -n "$FAKEAGENT_CHILD_PIDFILE" ]; then
+  bash -c 'trap "" TERM; sleep 60' &
+  echo $! > "$FAKEAGENT_CHILD_PIDFILE"
+fi
 if [ -n "$FAKEAGENT_ARGS_LOG" ]; then
   echo "$@" >> "$FAKEAGENT_ARGS_LOG"
 fi
@@ -59,10 +79,25 @@ if [ "$FAKEAGENT_PROTO" = "codex" ]; then
     done
   fi
   echo "{\"type\":\"thread.started\",\"thread_id\":\"$S\"}"
+  if [ -n "$FAKEAGENT_STALL" ]; then
+    sleep "$FAKEAGENT_STALL"
+  fi
   echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"$T\"}}"
   echo "{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":$IN,\"cached_input_tokens\":0,\"output_tokens\":$OUT}}"
   exit 0
 fi
 echo "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"$S\"}"
+if [ -n "$FAKEAGENT_CHATTER" ]; then
+  for _ in $(seq 1 "$FAKEAGENT_CHATTER"); do
+    echo '{"type":"noise"}'
+    sleep 0.1
+  done
+fi
+if [ -n "$FAKEAGENT_STALL" ]; then
+  sleep "$FAKEAGENT_STALL"
+fi
 echo "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"$T\"}]}}"
 echo "{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"$T\",\"session_id\":\"$S\",\"is_error\":false,\"usage\":{\"input_tokens\":$IN,\"output_tokens\":$OUT}}"
+if [ -n "$FAKEAGENT_LINGER" ]; then
+  sleep "$FAKEAGENT_LINGER"
+fi

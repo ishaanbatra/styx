@@ -14,6 +14,16 @@ agy.cap_pct              = 80
 agy.messages_per_5h      = 100
 agy.messages_per_week    = 500
 ollama.cap_pct           = 0    # local, unlimited
+# Per-CLI time limits (uncomment to override styx defaults):
+#   <cli>.timeout_minutes      — CLI-verb channel sends (default 10m)
+#   <cli>.turn_timeout_minutes — agent-turn wall-clock backstop
+#                                (default 120m claude/codex, 30m agy)
+#   <cli>.stall_minutes        — agent-turn no-output kill for streaming CLIs
+#                                (default 15m; agy has no stream, always off)
+# Liveness, not the clock, is the primary hang detector — keep the backstop
+# generous so slow-but-healthy dispatches are never killed for taking long.
+# claude.turn_timeout_minutes = 120
+# claude.stall_minutes        = 15
 
 # ── Ollama model residency ──
 # Short chat residency leaves memory available for cloud CLI subprocesses.

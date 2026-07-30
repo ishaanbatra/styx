@@ -1305,7 +1305,7 @@ func TestPulseKeepsMirrorFreshAndFlushesFinal(t *testing.T) {
 		return err == nil && len(states) == 1 && !states[0].Done && states[0].Last == "reading files"
 	})
 
-	board.Done("p1/claude", 3*time.Second)
+	board.Done("p1/claude", 3*time.Second, activity.OutcomeOK)
 	waitFor(t, "final flush shows done", func() bool {
 		states, _, err := activity.ReadMirror(path)
 		return err == nil && len(states) == 1 && states[0].Done
@@ -1454,5 +1454,93 @@ func TestDispatchParallelPerTaskFailures(t *testing.T) {
 	// Bad args (no tasks) IS a whole-call error.
 	if _, err := callTool(t, d, "dispatch_parallel", map[string]any{"tasks": []map[string]any{}}); err == nil {
 		t.Fatal("empty tasks must be a call error")
+	}
+}
+
+// TestAgentDispatchSpecCarriesLimits: the MCP timeout_minutes/stall_minutes
+// args must reach the DispatchSpec for BOTH dispatch paths (single and
+// parallel share this constructor — the parallel path silently dropped the
+// override before it existed).
+func TestAgentDispatchSpecCarriesLimits(t *testing.T) {
+	in := dispatchArgs{CLI: "claude", Message: "go", Risk: "edit",
+		TimeoutMinutes: 90, StallMinutes: 5}
+	spec := agentDispatchSpec(in, "m")
+	if spec.Timeout != 90*time.Minute {
+		t.Errorf("Timeout = %v, want 90m", spec.Timeout)
+	}
+	if spec.Stall != 5*time.Minute {
+		t.Errorf("Stall = %v, want 5m", spec.Stall)
+	}
+	if spec.Model != "m" || spec.CLI != "claude" {
+		t.Errorf("spec = %+v, want model/cli carried", spec)
+	}
+
+	in = dispatchArgs{CLI: "codex", Message: "go", Risk: "read", StallMinutes: -1}
+	spec = agentDispatchSpec(in, "m")
+	if spec.Stall >= 0 {
+		t.Errorf("Stall = %v, want negative (disabled for this dispatch)", spec.Stall)
+	}
+	if spec.Timeout != 0 {
+		t.Errorf("Timeout = %v, want 0 (manager default)", spec.Timeout)
+	}
+	if !spec.ReadOnly {
+		t.Error("read risk must map to ReadOnly")
+	}
+}
+
+// TestOneShotRejectsAgentLimitArgs: ollama/mlx one-shots have no agent turn,
+// so a timeout_minutes/stall_minutes arg would be silently ignored — the
+// conductor cannot observe an ignored argument, so reject it loudly (same
+// contract as background+one-shot).
+func TestOneShotRejectsAgentLimitArgs(t *testing.T) {
+	if err := checkOneShotArgs(dispatchArgs{CLI: "ollama", TimeoutMinutes: 5}); err == nil {
+		t.Error("one-shot with timeout_minutes must error")
+	}
+	if err := checkOneShotArgs(dispatchArgs{CLI: "mlx", StallMinutes: 3}); err == nil {
+		t.Error("one-shot with stall_minutes must error")
+	}
+	if err := checkOneShotArgs(dispatchArgs{CLI: "ollama"}); err != nil {
+		t.Errorf("plain one-shot must pass, got %v", err)
+	}
+}
+
+// TestAwaitedResultShaping: an awaited dispatch that timed out must return
+// the structured collect payload — flattening it to an error string discards
+// the resume note on a task that was just claimed (gone for good). Plain
+// errors stay errors.
+func TestAwaitedResultShaping(t *testing.T) {
+	done := map[string]any{"status": taskDone, "text": "ok"}
+	if res, err := awaitedResult(done); err != nil || res.(map[string]any)["text"] != "ok" {
+		t.Errorf("done result = %v, %v", res, err)
+	}
+	to := map[string]any{"status": taskTimeout, "error": "stalled", "note": "resume it"}
+	res, err := awaitedResult(to)
+	if err != nil {
+		t.Fatalf("timeout must return the structured payload, got err %v", err)
+	}
+	if m, _ := res.(map[string]any); m["note"] != "resume it" {
+		t.Errorf("timeout payload = %v, want the note to survive", res)
+	}
+	if _, err := awaitedResult(map[string]any{"status": taskError, "error": "boom"}); err == nil || !strings.Contains(err.Error(), "boom") {
+		t.Errorf("error status must surface as an error, got %v", err)
+	}
+}
+
+// TestCheckAgentLimitArgs: limit args that would be silently ignored are
+// rejected loudly — agy has no event stream so stall_minutes never applies,
+// and negative timeout_minutes has no meaning (unlike stall_minutes, where
+// negative = disable).
+func TestCheckAgentLimitArgs(t *testing.T) {
+	if err := checkAgentLimitArgs(dispatchArgs{CLI: "agy", StallMinutes: 5}); err == nil {
+		t.Error("agy with stall_minutes must error (no event stream to watch)")
+	}
+	if err := checkAgentLimitArgs(dispatchArgs{CLI: "claude", TimeoutMinutes: -3}); err == nil {
+		t.Error("negative timeout_minutes must error")
+	}
+	if err := checkAgentLimitArgs(dispatchArgs{CLI: "claude", StallMinutes: -1}); err != nil {
+		t.Errorf("negative stall_minutes is the documented disable, got %v", err)
+	}
+	if err := checkAgentLimitArgs(dispatchArgs{CLI: "agy", TimeoutMinutes: 30}); err != nil {
+		t.Errorf("agy with timeout_minutes is fine (its only limit), got %v", err)
 	}
 }

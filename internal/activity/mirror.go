@@ -21,6 +21,7 @@ type mirrorState struct {
 	Last    string        `json:"last"`
 	LastAt  time.Time     `json:"last_at"`
 	Done    bool          `json:"done"`
+	Outcome string        `json:"outcome,omitempty"` // absent in pre-outcome mirrors = OK
 	Elapsed time.Duration `json:"elapsed"`
 }
 
@@ -30,7 +31,8 @@ func WriteMirror(path string, states []AgentState, note string) error {
 	mf := mirrorFile{Note: note}
 	for _, s := range states {
 		mf.States = append(mf.States, mirrorState{
-			Label: s.Label, Last: s.Last, LastAt: s.LastAt, Done: s.Done, Elapsed: s.Elapsed,
+			Label: s.Label, Last: s.Last, LastAt: s.LastAt,
+			Done: s.Done, Outcome: s.Outcome, Elapsed: s.Elapsed,
 		})
 	}
 	b, err := json.MarshalIndent(mf, "", "  ")
@@ -62,7 +64,8 @@ func ReadMirror(path string) ([]AgentState, string, error) {
 	out := make([]AgentState, 0, len(mf.States))
 	for _, s := range mf.States {
 		out = append(out, AgentState{
-			Label: s.Label, Last: s.Last, LastAt: s.LastAt, Done: s.Done, Elapsed: s.Elapsed,
+			Label: s.Label, Last: s.Last, LastAt: s.LastAt,
+			Done: s.Done, Outcome: s.Outcome, Elapsed: s.Elapsed,
 		})
 	}
 	return out, mf.Note, nil

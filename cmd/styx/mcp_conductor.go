@@ -367,10 +367,14 @@ func dispatchSignals(message string) string {
 }
 
 // outcomeErrKind classifies a completed command's error for the outcome row:
-// the channel's classified kind when available, else "other". "" on success.
+// the agent turn's timeout, the channel's classified kind when available,
+// else "other". "" on success.
 func outcomeErrKind(err error) string {
 	if err == nil {
 		return ""
+	}
+	if _, ok := agent.AsTimeout(err); ok {
+		return "timeout"
 	}
 	var ce *channel.ClassifiedError
 	if errors.As(err, &ce) {
@@ -442,10 +446,6 @@ func (d *conductorDeps) managerForProject(p project.Project) (*managed, error) {
 		mem.Close()
 		return nil, err
 	}
-	timeout := 10 * time.Minute
-	if d.a.routing.Budget.Claude.TimeoutMinutes > 0 {
-		timeout = time.Duration(d.a.routing.Budget.Claude.TimeoutMinutes) * time.Minute
-	}
 	och := rawChannel(d.a.channels["ollama"])
 	m := &managed{mem: mem, mgr: &agent.Manager{
 		Project:   p,
@@ -469,7 +469,8 @@ func (d *conductorDeps) managerForProject(p project.Project) (*managed, error) {
 		},
 		ThresholdPct: d.a.routing.Brain.ContextThresholdPct,
 		DistillModel: d.a.routing.Tiers["haiku"],
-		Timeout:      timeout,
+		Limits:       agentLimits(d.a.routing),
+		FirstEvent:   agent.DefaultFirstEventTimeout,
 		Logf:         logStatus,
 		Board:        d.board,
 	}}
@@ -478,7 +479,8 @@ func (d *conductorDeps) managerForProject(p project.Project) (*managed, error) {
 }
 
 // collectOne shapes one task's collect payload. Finished tasks (done, error,
-// orphaned) are claimed by being collected; live tasks report status only.
+// timeout, orphaned) are claimed by being collected; live tasks report
+// status only.
 func collectOne(reg *taskRegistry, tk bgTask) map[string]any {
 	switch tk.State {
 	case taskQueued, taskRunning:
@@ -497,13 +499,36 @@ func collectOne(reg *taskRegistry, tk bgTask) map[string]any {
 		}
 		reg.Claim(tk.ID)
 		return out
-	default: // error, orphaned
+	default: // error, timeout, orphaned
 		reg.Claim(tk.ID)
-		return map[string]any{
+		out := map[string]any{
 			"task_id": tk.ID, "status": tk.State, "error": tk.Err,
 			"thread": tk.Spec.Thread, "cli": tk.Spec.CLI,
 		}
+		if tk.State == taskTimeout {
+			out["timeout_phase"] = tk.TimeoutPhase
+			out["note"] = timeoutNote(tk.Spec.CLI, tk.TimeoutPhase, tk.TimeoutSawOutput)
+		}
+		return out
 	}
+}
+
+// timeoutNote tells the conductor what a timeout kill actually left behind,
+// per phase, CLI, and evidence — promising a resumable session that doesn't
+// exist (evidence-clean spawn kills ran nothing; agy has no session resume),
+// or claiming "nothing ran" when the CLI demonstrably produced output, would
+// make it re-do or skip the wrong work.
+func timeoutNote(cli, phase string, sawOutput bool) string {
+	if phase == string(agent.TimeoutSpawn) {
+		if sawOutput {
+			return "killed before any parseable protocol event, but the CLI DID produce output (protocol drift?) — real work may have run; check the workspace before re-dispatching"
+		}
+		return "the spawn produced no work — nothing ran and there is nothing to recover; re-dispatch the same message if still needed"
+	}
+	if cli == "agy" {
+		return "timed out mid-run — agy sessions cannot be resumed; the workspace survives, check it for completed work before re-doing anything"
+	}
+	return "timed out mid-run — the session and workspace survive; dispatch to the same thread to resume, and check the workspace for completed work before re-doing anything"
 }
 
 // attributedMessage appends the styx commit-trailer instruction to
@@ -518,15 +543,73 @@ func attributedMessage(msg, risk string) string {
 }
 
 type dispatchArgs struct {
-	Project      string   `json:"project"`
-	Thread       string   `json:"thread"`
-	CLI          string   `json:"cli"`
-	Message      string   `json:"message"`
-	Model        string   `json:"model"`
-	Risk         string   `json:"risk"`
-	ExtraRoots   []string `json:"extra_roots"`
-	ConfirmToken string   `json:"confirm_token"`
-	Background   bool     `json:"background"`
+	Project        string   `json:"project"`
+	Thread         string   `json:"thread"`
+	CLI            string   `json:"cli"`
+	Message        string   `json:"message"`
+	Model          string   `json:"model"`
+	Risk           string   `json:"risk"`
+	ExtraRoots     []string `json:"extra_roots"`
+	ConfirmToken   string   `json:"confirm_token"`
+	Background     bool     `json:"background"`
+	TimeoutMinutes int      `json:"timeout_minutes"` // per-dispatch wall-clock override; 0 = defaults
+	StallMinutes   int      `json:"stall_minutes"`   // per-dispatch stall override; <0 disables, 0 = defaults
+}
+
+// agentDispatchSpec renders MCP dispatch args as the manager's DispatchSpec —
+// the one place the timeout_minutes/stall_minutes overrides cross into the
+// agent layer, shared by dispatch and dispatch_parallel so neither path can
+// silently drop them.
+func agentDispatchSpec(in dispatchArgs, model string) agent.DispatchSpec {
+	spec := agent.DispatchSpec{
+		Thread: in.Thread, CLI: in.CLI, Model: model,
+		Message: attributedMessage(in.Message, in.Risk), ExtraRoots: in.ExtraRoots,
+		ReadOnly: in.Risk == "read",
+		Timeout:  time.Duration(in.TimeoutMinutes) * time.Minute,
+	}
+	if in.StallMinutes < 0 {
+		spec.Stall = -1 // legitimately silent work: backstop only
+	} else {
+		spec.Stall = time.Duration(in.StallMinutes) * time.Minute
+	}
+	return spec
+}
+
+// checkOneShotArgs rejects agent-turn limit args on ollama/mlx one-shots:
+// they have no agent turn, so the overrides would be silently ignored — and
+// the conductor cannot observe an ignored argument.
+func checkOneShotArgs(in dispatchArgs) error {
+	if in.TimeoutMinutes != 0 || in.StallMinutes != 0 {
+		return fmt.Errorf("%s one-shots take no timeout_minutes/stall_minutes — those bound agent turns (claude/codex/agy); drop them", in.CLI)
+	}
+	return nil
+}
+
+// checkAgentLimitArgs rejects limit args an agent dispatch would silently
+// ignore: agy has no event stream, so stall_minutes never applies to it (its
+// only limit is timeout_minutes), and a negative timeout_minutes has no
+// meaning (unlike stall_minutes, where negative = disable).
+func checkAgentLimitArgs(in dispatchArgs) error {
+	if in.CLI == "agy" && in.StallMinutes != 0 {
+		return fmt.Errorf("agy has no event stream — stall_minutes does not apply; only timeout_minutes bounds agy dispatches")
+	}
+	if in.TimeoutMinutes < 0 {
+		return fmt.Errorf("timeout_minutes must be >= 0 (got %d); to disable stall detection use stall_minutes: -1", in.TimeoutMinutes)
+	}
+	return nil
+}
+
+// awaitedResult shapes an awaited dispatch's terminal payload. A timeout
+// returns the structured collect map — the task was just claimed, so
+// flattening it to an error string would discard the resume note for good.
+// Other failures surface as plain errors, as before.
+func awaitedResult(r map[string]any) (any, error) {
+	switch r["status"] {
+	case taskDone, taskTimeout:
+		return r, nil
+	default:
+		return nil, fmt.Errorf("%v", r["error"])
+	}
 }
 
 // conductorTools builds the dispatch + thread_status tool set bound to d.
@@ -547,15 +630,17 @@ func conductorToolsWithHeartbeatInterval(d *conductorDeps, heartbeatInterval tim
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"project":       map[string]any{"type": "string", "description": "registered project alias; empty = the project styx was launched in"},
-					"thread":        map[string]any{"type": "string", "description": "thread name; empty = cli name"},
-					"cli":           map[string]any{"type": "string", "enum": []string{"claude", "codex", "agy", "ollama", "mlx"}},
-					"message":       map[string]any{"type": "string"},
-					"model":         map[string]any{"type": "string", "description": "tier (opus|sonnet|haiku) or raw model id; empty = channel default (ollama uses the routing brain model; mlx uses its adapter default)"},
-					"risk":          map[string]any{"type": "string", "enum": []string{"read", "edit", "ship"}},
-					"extra_roots":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-					"confirm_token": map[string]any{"type": "string"},
-					"background":    map[string]any{"type": "boolean", "description": "true = return a task_id immediately and run in the background; collect fetches the result"},
+					"project":         map[string]any{"type": "string", "description": "registered project alias; empty = the project styx was launched in"},
+					"thread":          map[string]any{"type": "string", "description": "thread name; empty = cli name"},
+					"cli":             map[string]any{"type": "string", "enum": []string{"claude", "codex", "agy", "ollama", "mlx"}},
+					"message":         map[string]any{"type": "string"},
+					"model":           map[string]any{"type": "string", "description": "tier (opus|sonnet|haiku) or raw model id; empty = channel default (ollama uses the routing brain model; mlx uses its adapter default)"},
+					"risk":            map[string]any{"type": "string", "enum": []string{"read", "edit", "ship"}},
+					"extra_roots":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"confirm_token":   map[string]any{"type": "string"},
+					"background":      map[string]any{"type": "boolean", "description": "true = return a task_id immediately and run in the background; collect fetches the result"},
+					"timeout_minutes": map[string]any{"type": "integer", "description": "wall-clock cap for this dispatch, agent CLIs only — rejected on ollama/mlx one-shots (empty = generous default; negative rejected). Hangs are caught by output-stall detection, so only set this to bound a task you want stopped even while it is still active. On unix, kills allow a short flush grace, so the cap is soft by up to a minute"},
+					"stall_minutes":   map[string]any{"type": "integer", "description": "no-output stall cap for this dispatch, claude/codex only — rejected on agy (no event stream; only timeout_minutes bounds it) and on one-shots (empty = default, ~15m). Set higher — or negative to disable stall detection entirely — for work that is legitimately silent longer than that; the wall clock still bounds it"},
 				},
 				"required": []string{"cli", "message", "risk"},
 			},
@@ -576,6 +661,13 @@ func conductorToolsWithHeartbeatInterval(d *conductorDeps, heartbeatInterval tim
 					return nil, fmt.Errorf("risk must be read|edit|ship, got %q", in.Risk)
 				}
 				oneShot := in.CLI == "ollama" || in.CLI == "mlx"
+				if oneShot {
+					if err := checkOneShotArgs(in); err != nil {
+						return nil, err
+					}
+				} else if err := checkAgentLimitArgs(in); err != nil {
+					return nil, err
+				}
 				if in.Background {
 					if in.Risk == "ship" {
 						return nil, fmt.Errorf("ship-risk dispatch cannot run in background — the confirmation handshake is interactive; dispatch it synchronously")
@@ -660,11 +752,7 @@ func conductorToolsWithHeartbeatInterval(d *conductorDeps, heartbeatInterval tim
 					Model: model, Risk: in.Risk, Signals: dispatchSignals(in.Message),
 					Start: start,
 				}
-				spec := agent.DispatchSpec{
-					Thread: in.Thread, CLI: in.CLI, Model: model,
-					Message: attributedMessage(in.Message, in.Risk), ExtraRoots: in.ExtraRoots,
-					ReadOnly: in.Risk == "read",
-				}
+				spec := agentDispatchSpec(in, model)
 				if in.Background {
 					runFn := func(bctx context.Context, id string) (map[string]any, error) {
 						// bctx is the server's root context: the task survives
@@ -712,11 +800,7 @@ func conductorToolsWithHeartbeatInterval(d *conductorDeps, heartbeatInterval tim
 					return map[string]any{"detached": true, "task_id": id,
 						"note": "await interrupted; the task keeps running — collect fetches its result"}, nil
 				}
-				r := out.Results[0]
-				if r["status"] != taskDone {
-					return nil, fmt.Errorf("%v", r["error"])
-				}
-				return r, nil
+				return awaitedResult(out.Results[0])
 			},
 		},
 		{
@@ -1073,13 +1157,15 @@ func conductorToolsWithHeartbeatInterval(d *conductorDeps, heartbeatInterval tim
 						"items": map[string]any{
 							"type": "object",
 							"properties": map[string]any{
-								"project":     map[string]any{"type": "string", "description": "registered project alias; empty = the project styx was launched in"},
-								"thread":      map[string]any{"type": "string", "description": "thread name; empty = cli name"},
-								"cli":         map[string]any{"type": "string", "enum": []string{"claude", "codex", "agy"}},
-								"message":     map[string]any{"type": "string"},
-								"model":       map[string]any{"type": "string", "description": "tier (opus|sonnet|haiku) or raw model id; empty = channel default"},
-								"risk":        map[string]any{"type": "string", "enum": []string{"read", "edit"}},
-								"extra_roots": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+								"project":         map[string]any{"type": "string", "description": "registered project alias; empty = the project styx was launched in"},
+								"thread":          map[string]any{"type": "string", "description": "thread name; empty = cli name"},
+								"cli":             map[string]any{"type": "string", "enum": []string{"claude", "codex", "agy"}},
+								"message":         map[string]any{"type": "string"},
+								"model":           map[string]any{"type": "string", "description": "tier (opus|sonnet|haiku) or raw model id; empty = channel default"},
+								"risk":            map[string]any{"type": "string", "enum": []string{"read", "edit"}},
+								"extra_roots":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+								"timeout_minutes": map[string]any{"type": "integer", "description": "wall-clock cap for this task (empty = generous default; negative rejected); on unix, soft by up to a minute of flush grace"},
+								"stall_minutes":   map[string]any{"type": "integer", "description": "no-output stall cap for this task, claude/codex only — rejected on agy (empty = default, ~15m; negative disables stall detection)"},
 							},
 							"required": []string{"cli", "message", "risk"},
 						},
@@ -1122,6 +1208,10 @@ func conductorToolsWithHeartbeatInterval(d *conductorDeps, heartbeatInterval tim
 						fail(fmt.Errorf("risk must be read|edit in a parallel dispatch, got %q", tin.Risk))
 						continue
 					}
+					if err := checkAgentLimitArgs(tin); err != nil {
+						fail(err)
+						continue
+					}
 					if err := d.spawnBudgetCheck(ctx, tin.CLI); err != nil {
 						fail(err)
 						continue
@@ -1144,11 +1234,7 @@ func conductorToolsWithHeartbeatInterval(d *conductorDeps, heartbeatInterval tim
 						Model: model, Risk: tin.Risk, Signals: dispatchSignals(tin.Message),
 						Start: time.Now(),
 					}
-					spec := agent.DispatchSpec{
-						Thread: tin.Thread, CLI: tin.CLI, Model: model,
-						Message: attributedMessage(tin.Message, tin.Risk), ExtraRoots: tin.ExtraRoots,
-						ReadOnly: tin.Risk == "read",
-					}
+					spec := agentDispatchSpec(tin, model)
 					mgr := m.mgr
 					runFn := func(bctx context.Context, id string) (map[string]any, error) {
 						ameta := meta

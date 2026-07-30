@@ -14,12 +14,21 @@ import (
 // its prompt small.
 const recentCap = 20
 
+// Terminal outcomes a finished agent can carry. A missing outcome (old
+// mirrors, pre-outcome writers) reads as OK so existing files stay loadable.
+const (
+	OutcomeOK      = "ok"
+	OutcomeError   = "error"
+	OutcomeTimeout = "timeout"
+)
+
 // AgentState is an immutable snapshot of one agent's liveness.
 type AgentState struct {
 	Label   string
 	Last    string
 	LastAt  time.Time
 	Done    bool
+	Outcome string // OutcomeOK|OutcomeError|OutcomeTimeout; "" (legacy) = OK
 	Elapsed time.Duration
 	Recent  []string
 
@@ -37,6 +46,7 @@ type agentRec struct {
 	last    string
 	lastAt  time.Time
 	done    bool
+	outcome string
 	elapsed time.Duration
 	recent  []recentEvent
 }
@@ -86,8 +96,11 @@ func (b *Board) Record(label, summary string) {
 	}
 }
 
-// Done marks label finished with its total elapsed time.
-func (b *Board) Done(label string, elapsed time.Duration) {
+// Done marks label finished with its total elapsed time and terminal outcome
+// (OutcomeOK|OutcomeError|OutcomeTimeout; "" reads as OK). The outcome is
+// what lets watch render a killed dispatch as ✗/⏱ instead of ✓ — a finished
+// agent is not necessarily a successful one.
+func (b *Board) Done(label string, elapsed time.Duration, outcome string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	r := b.ag[label]
@@ -97,6 +110,7 @@ func (b *Board) Done(label string, elapsed time.Duration) {
 		b.order = append(b.order, label)
 	}
 	r.done = true
+	r.outcome = outcome
 	r.elapsed = elapsed
 }
 
@@ -115,7 +129,8 @@ func (b *Board) Snapshot() []AgentState {
 		}
 		out = append(out, AgentState{
 			Label: label, Last: r.last, LastAt: r.lastAt,
-			Done: r.done, Elapsed: r.elapsed, Recent: recent, recentEvents: events,
+			Done: r.done, Outcome: r.outcome, Elapsed: r.elapsed,
+			Recent: recent, recentEvents: events,
 		})
 	}
 	return out

@@ -455,6 +455,9 @@ func ensureFirstRun() error {
 		if result.TaskCapInjected {
 			logStatus("auto-upgraded routing.toml: seeded [conductor] max_background_tasks = 4")
 		}
+		if result.TurnLimitDocsInjected {
+			logStatus("auto-upgraded routing.toml: documented [budget] per-CLI time-limit knobs (turn_timeout_minutes / stall_minutes)")
+		}
 		if result.HostInjected {
 			logStatus("auto-upgraded routing.toml: seeded [conductor] host = \"claude\"")
 		}

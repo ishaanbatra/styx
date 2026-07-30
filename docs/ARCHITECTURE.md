@@ -5,7 +5,7 @@ owns:
   - "testdata/**"
   - "eval/**"
   - "e2e/**"
-last_verified: 2026-07-25 # research convergence repair verified
+last_verified: 2026-07-30 # turn-limit lifecycle finish: line-liveness, group-SIGKILL escalation, evidence-gated retry, phase-aware notes, config split
 ---
 
 # Styx Architecture
@@ -499,9 +499,23 @@ the first available rule fallback whose channel is not already used by another
 slot; substitutions mark the Decision `Degraded` and name the slot and cause in
 `Reason`. If no non-colliding fallback is available, the configured target is
 kept, but the degraded reason makes that condition visible to review narration.
-Per-channel caps also carry optional `timeout_minutes` for non-interactive
-subprocess sends; unset claude/codex/agy timeouts default to 10 minutes in app
-wiring. `Brain` configures the planned local ollama routing brain and memory
+Per-channel caps also carry optional time-limit keys, split by consumer so
+one key never silently means two things: `timeout_minutes` bounds CLI-verb
+channel sends (`defaultChannels`; unset still defaults to 10 minutes), while
+`turn_timeout_minutes` and `stall_minutes` bound agent turns (REPL +
+conductor dispatch), resolved by `cmd/styx/agent_limits.go` with the
+wrong-kill-avoiding defaults described in "Agent threads":
+`turn_timeout_minutes` is a generous wall-clock *backstop* (default 120m for
+claude/codex, 30m for agy) and `stall_minutes` (default 15m) is the
+no-output kill for streaming CLIs — liveness, not the clock, is the primary
+hang detector. Configs written before the split keep working:
+`agent_limits.go` falls back to `timeout_minutes` for the turn backstop when
+`turn_timeout_minutes` is unset. All three keys are documented (commented
+out) in the seeded routing.toml's `[budget]` section
+(`cmd/styx/default_routing.go`), and `EnsureTurnLimitDocs`
+(`internal/config/upgrade.go`) injects the same comment block into existing
+configs' `[budget]` sections on upgrade — a user's routing.toml is the only
+user-facing documentation of these knobs. `Brain` configures the planned local ollama routing brain and memory
 embedding model. `Ollama` configures chat/brain model residency with
 `host` and chat/brain model residency with `keep_alive` (default `"5m"` even
 when upgraded files have no `[ollama]` section), plus startup warming with
@@ -772,7 +786,50 @@ non-resume CLIs, last distillation checkpoint, context-token meter, turn count,
 and update timestamp. Stores are created lazily and saved with tmp+rename.
 
 `Runner` executes one turn by spawning the adapter's CLI with an optional
-timeout and working directory. For stream-capable adapters it scans stdout
+working directory and a three-layer turn-limit policy designed so healthy
+long-running dispatches are never wrongly killed (`internal/agent/timeout.go`):
+`FirstEventTimeout` kills a spawn that produced no first *parsed* event,
+`StallTimeout` kills a streaming turn whose output stopped (the primary
+mid-run hang detector), and `Timeout` is a generous wall-clock backstop that
+only catches active-but-looping agents (and is the sole limit for
+non-streaming adapters like agy, which emit no events to watch). Liveness is
+**any output line**, not just parsed protocol events — codex deltas and
+unknown event types parse as not-ok but still prove the CLI is working, so
+the stall watchdog stamps recency before the parse gate. The spawn watchdog
+is stricter on purpose: it stays armed until a protocol event actually
+parses, so a CLI whose stream format drifted trips it (with
+`SawOutput: true` on the error — evidence that this was drift, not a hung
+spawn; the flag is re-stamped after the drain so output flushed during the
+kill grace also counts) instead of running blind. Once the result event
+parses the turn is semantically complete and stall/spawn checks stop — a
+CLI that lingers before exiting is not a stall — but the drain is bounded:
+a process (or pipe-holding group straggler) still lingering a full kill
+grace after the result is cut (`errPostResultCut`), and `Send` returns the
+fully-parsed result as a *success*, since only the exit was missing. Watchdog kills
+are graceful and *complete* (`configureKill` in
+`kill_unix.go`/`kill_windows.go`): the CLI runs in its own process group,
+cancellation sends SIGTERM to the whole group so the agent and its children —
+test runs, builds — can flush and exit, and styx itself escalates to a
+group-wide SIGKILL after the grace window (`KillGrace`, default 60s): a
+timer armed in `Cancel` fires SIGKILL at the group at grace, and the reap
+func the runner defers after `cmd.Wait` sweeps stragglers immediately. Go's
+own `WaitDelay` escalation is NOT relied on for this — it hard-kills only
+the direct child, which would leave a SIGTERM-ignoring grandchild running
+forever; `WaitDelay` is kept slightly past grace purely so a pipe-holding
+straggler cannot block `Wait`. (Windows keeps Go's default hard kill and
+`WaitDelay` only; grandchild trees are orphaned there — a documented
+tiered-platform asymmetry.) Every watchdog kill surfaces as a typed
+`*TimeoutError{CLI, Phase: spawn|stall|deadline, Limit, LastActivity,
+SawOutput}` (`AsTimeout` unwraps through fmt wrapping) so registry, watch,
+collect, and budget rows report `timeout` instead of a bare `signal:
+killed`. Attribution is by construction, not after-the-fact inspection: the
+backstop is armed with `context.WithDeadlineCause` carrying the typed
+deadline `TimeoutError` as its cause, and `timeoutCause` simply unwraps
+`context.Cause` — only the runner mints `*TimeoutError` causes, so any
+termination of the caller's own context (cancellation *or* a
+caller-supplied deadline, whose causes are plain context errors) can never
+masquerade as a timeout, even when it lands mid-teardown of a genuine one.
+For stream-capable adapters it scans stdout
 line-by-line, emits parsed events to the caller, captures session IDs, and
 records real input/output token counts from the final result. Because codex's
 `turn.completed` carries usage but no text (the text arrived in a prior
@@ -796,7 +853,16 @@ executable stream-json fixture for runner and manager lifecycle tests, including
 resume argument assertions and dead-session simulation; its `FAKEAGENT_SLEEP`
 knob (seconds) sleeps once, before either protocol block emits, so tests can
 hold a dispatch "running" long enough to observe it mid-flight (e.g. the B1
-background-dispatch roundtrip in `cmd/styx/mcp_conductor_test.go`).
+background-dispatch roundtrip in `cmd/styx/mcp_conductor_test.go`), and its
+`FAKEAGENT_STALL` knob (seconds) sleeps *after* the init event so
+stall-watchdog tests see a session id arrive and then silence. Further
+lifecycle knobs: `FAKEAGENT_CHATTER` (N unparseable noise lines at 0.1s
+intervals after init — liveness-not-events tests), `FAKEAGENT_LINGER`
+(seconds to sleep after the result event — result-disarms-stall tests),
+`FAKEAGENT_TRAP_TERM` (ignore SIGTERM — late-output and graceful-kill
+tests), and `FAKEAGENT_CHILD_PIDFILE` (spawn a SIGTERM-ignoring background
+child and write its pid — the process-group SIGKILL escalation test kills
+it and asserts it died).
 
 `Thread` and `ThreadStore` guard against the concurrency B1 background
 dispatch introduces: a background task's goroutine can call `Manager.Dispatch`
@@ -845,13 +911,42 @@ shares across every bound project never cross-attributes two projects' like-name
 threads (e.g. both running a `codex` task); renderers strip the `"<projectID>/"`
 prefix for display (`activity.Render`). `Dispatch` stamps `start :=
 time.Now()` on entry and, immediately after `m.record(...)` and before the
-`err != nil` branch, calls `m.Board.Done(label, time.Since(start))` — one
-placement that covers both the error and success return paths, so a failed
-turn still clears the agent's "in flight" state on the board. A codex thread that predates
+`err != nil` branch, calls `m.Board.Done(label, time.Since(start),
+outcomeFor(err))` — one placement that covers both the error and success
+return paths, so a failed turn still clears the agent's "in flight" state on
+the board, and the outcome (`ok`/`error`/`timeout`) is what lets `styx watch`
+render a killed dispatch as ✗/⏱ instead of a completion-identical ✓. Turn
+limits resolve per dispatch: `Manager.Limits map[string]CLILimits` carries
+each CLI's backstop + stall (wired from `cmd/styx/agent_limits.go` in the
+REPL and conductor), `Manager.FirstEvent` arms the hung-spawn watchdog
+(`agent.DefaultFirstEventTimeout`, 2m), `DispatchSpec.Timeout` overrides the
+backstop for one dispatch (the MCP `timeout_minutes` arg),
+`DispatchSpec.Stall` overrides the stall limit for one dispatch (the MCP
+`stall_minutes` arg; negative disables stall detection for work that is
+legitimately silent — the backstop still applies), and `Manager.Timeout`
+remains the fallback for CLIs without a `Limits` entry.
+A codex thread that predates
 native resume (rolling `Summary`, no `SessionID`) seeds that summary into its
 first resume-capable turn as a one-time transition. If a resume-capable CLI
-reports a dead session, the manager clears the session ID and retries once using
-the last distillation as the handoff seed. When a resume-capable thread crosses its
+reports a dead session, the manager clears the session ID and retries once
+using the last distillation as the handoff seed — but **never for a
+timeout**: timeout errors are gated out of crash recovery, because a
+stall/deadline kill leaves real work and a live session behind, and silently
+clearing the session and re-running the task from scratch was exactly the
+double-cost failure observed in production (10m default timeout × silent
+re-run = the "20m00s kills"). On stall/deadline timeout the session id is
+preserved so the next dispatch to the thread *resumes* the interrupted work;
+on spawn timeout `Dispatch` makes exactly one fresh attempt, but only with
+evidence that nothing ran: no output was seen across the whole kill window
+(`TimeoutError.SawOutput`, re-stamped after the drain so grace-time flushes
+count) *and* no session id appeared (a late init event can land a session
+after the watchdog fires — a blind retry would then `--resume` the killed
+session and re-deliver the same message; protocol drift would blindly
+re-run real work). Caller cancellation
+(Ctrl-C, MCP server shutdown) is likewise gated out of crash recovery: it is
+not a crash, the session is intact, and recovery would clear the id and
+re-run on a dead context — destroying exactly the resumable state a restart
+needs. When a resume-capable thread crosses its
 configured context threshold, the manager asks the live session for a structured
 handoff using the distill model, writes that distillation to memory when an
 embedder/store are configured, clears the session ID, and starts the next turn
@@ -1847,8 +1942,10 @@ REPL loop.
   via `memory.Open`, loads `agent.LoadThreads(projectID)`, wires the
   claude/codex/agy adapters (`agent.NewClaudeAdapter/NewCodexAdapter/
   NewAgyAdapter`), the shared budget tracker, an ollama-backed `Summarize`
-  closure for distill-and-restart, and the `[budget.claude].timeout_minutes`
-  subprocess timeout (default 10m). Resolution: an **empty alias resolves to
+  closure for distill-and-restart, and per-CLI turn limits from
+  `agentLimits(routing)` (`cmd/styx/agent_limits.go`) plus the
+  `agent.DefaultFirstEventTimeout` spawn watchdog — backstop/stall semantics
+  per "Agent threads". Resolution: an **empty alias resolves to
   the server's cwd project** via `resolveGlobalTarget("")` — the launcher
   starts `styx mcp` in the launch directory, so cwd IS the caller's project
   for the conductor, matching `pipeline_run`'s own cwd resolution. A
@@ -1860,8 +1957,20 @@ REPL loop.
   "pass --dir" or "cd into a repo", so the error lists the registry instead
   of suggesting shell remedies.
 - `dispatch(project?, thread?, cli, message, model?, risk, extra_roots?,
-  confirm_token?, background?)` — `cli` is one of
-  `claude|codex|agy|ollama|mlx`;
+  confirm_token?, background?, timeout_minutes?, stall_minutes?)` — `cli` is
+  one of `claude|codex|agy|ollama|mlx`; `timeout_minutes` optionally caps
+  this one dispatch's wall clock (`DispatchSpec.Timeout`) — hangs are
+  already caught by stall detection, so it exists to bound tasks the
+  conductor wants stopped even while still active (on unix, soft by up to
+  the kill grace: the agent gets SIGTERM + up to 60s to flush before the
+  group SIGKILL; negative values are rejected); `stall_minutes` overrides
+  the no-output stall cap for one dispatch (`DispatchSpec.Stall`; negative
+  disables stall detection for legitimately silent work — the escape hatch
+  that keeps a >15m-silent task from being killed, re-dispatched via the
+  resume note, and killed again). Limit args a dispatch would silently
+  ignore are rejected loudly (`checkAgentLimitArgs`): agy has no event
+  stream, so `stall_minutes` on an agy dispatch is an error, as is a
+  negative `timeout_minutes`.
   `risk` is `read|edit|ship`. Validation (unknown cli, empty message, invalid
   risk) runs first and returns a plain error. For `risk: ship`, the
   **`internal/shipgate` check runs before project resolution** — a ship-risk
@@ -1882,11 +1991,16 @@ REPL loop.
   `{cli, text}`. `cli: mlx` follows the same synchronous one-shot accounting
   path through `a.channels["mlx"]`; an empty model resolves to the MLX
   adapter default. Neither local one-shot is accepted by `dispatch_parallel`
-  or as a background dispatch.
+  or as a background dispatch, and both **reject** `timeout_minutes`/
+  `stall_minutes` (`checkOneShotArgs`) — those bound agent turns, and an
+  ignored argument is unobservable to the conductor.
 
   Otherwise the call routes through `managerFor` and builds one shared
-  `spec := agent.DispatchSpec{Thread, CLI, Model, Message, ExtraRoots,
-  ReadOnly}` consumed by both forks below.
+  `spec := agentDispatchSpec(in, model)` — the single constructor (also used
+  by `dispatch_parallel`, so neither path can silently drop the overrides)
+  that renders `timeout_minutes`/`stall_minutes` into `DispatchSpec.Timeout`/
+  `.Stall` alongside `{Thread, CLI, Model, Message, ExtraRoots, ReadOnly}` —
+  consumed by both forks below.
 
 - **Awaited by default — spawn + observe (spec: awaited-dispatch, superpowers
   2026-07-08).** This is the governing behavior: `background` absent/`false`
@@ -1906,11 +2020,15 @@ REPL loop.
   streams `awaitTasks`'s board-derived progress line (done count, per-task
   heartbeat, notices for unrelated completions) in place of the removed
   `onEvent` "streaming (N events)" chatter. On completion the claimed task's
-  `collectOne` shape returns inline — `{task_id, status: "done", thread,
-  cli, text, tokens_in, tokens_out, model, duration_s}`, a superset of the
-  old sync result that now always carries `task_id` — or, on a task error,
-  `finishDispatch`'s wrapped `dispatch <cli>: %w` string surfaces as the
-  tool error. **Cancellation detaches.** If the call's `ctx` is cancelled
+  `collectOne` shape returns inline, shaped by `awaitedResult`:
+  `{task_id, status: "done", thread, cli, text, tokens_in, tokens_out,
+  model, duration_s}` for success (a superset of the old sync result that
+  now always carries `task_id`), and the **structured timeout payload**
+  `{task_id, status: "timeout", error, timeout_phase, note, thread, cli}`
+  for a timeout — the task was just claimed, so flattening it to an error
+  string would discard the resume note for good. Plain task errors still
+  surface as the tool error (`finishDispatch`'s wrapped
+  `dispatch <cli>: %w` string). **Cancellation detaches.** If the call's `ctx` is cancelled
   mid-await (host Esc → `notifications/cancelled`, per-call cancellation
   wired in Task 1; or the server's EOF drain), `awaitTasks` returns
   `{Detached: true}` without claiming anything, and the handler returns
@@ -1971,8 +2089,8 @@ REPL loop.
      fail on budget/circuit grounds is refused at spawn time instead of
      burning a registry slot only to fail invisibly later.
   5. Only past all four checks does project/thread resolution happen, after
-     which (right after `meta := dispatchMeta{...}` and `spec := agent.
-     DispatchSpec{...}` are assembled) the background fork's `runFn(bctx,
+     which (right after `meta := dispatchMeta{...}` and `spec :=
+     agentDispatchSpec(in, model)` are assembled) the background fork's `runFn(bctx,
      id)` closure — `bctx` is the registry's root context, not this call's
      `ctx` — sets `bmeta.Background = true; bmeta.TaskID = id`, brackets
      `m.mgr.Dispatch(bctx, spec, nil)` (no progress callback: this tool
@@ -2076,7 +2194,9 @@ REPL loop.
     are **claimed as a side effect of being collected**: `taskDone` returns a
     fresh map seeded with `task_id`/`status: "done"` and every key copied
     from `tk.Result`; `taskError`/`taskOrphaned` return `{task_id, status,
-    error, thread, cli}` and likewise claim. Claimed tasks stop appearing in
+    error, thread, cli}` and likewise claim; `taskTimeout` returns the same
+    shape plus `timeout_phase` and the phase/CLI/evidence-keyed `note`
+    (`timeoutNote`, see "States" below). Claimed tasks stop appearing in
     the unfiltered surfaces but remain fetchable by id for the process
     lifetime.
   - **Non-waiting without `task_id`**: iterates `d.reg.Snapshot()` once. Live
@@ -2113,7 +2233,10 @@ REPL loop.
     <thread>, <elapsed>)"`; terminal states → `"<id> <state>[ unclaimed]
     (<cli>, thread <thread>)"`.
 - `dispatch_parallel` — awaited N-agent fan-out: an array of {cli, message,
-  risk, thread?, project?, model?, extra_roots?} specs, each spawned as a
+  risk, thread?, project?, model?, extra_roots?, timeout_minutes?,
+  stall_minutes?} specs (the limit overrides carry the same semantics and
+  validation as `dispatch`: negative stall disables, negative timeout and
+  agy+stall are rejected per entry), each spawned as a
   registry task (read risk runs concurrently; ordering rules queue
   collisions), observed by the same awaiter as `dispatch`. Per-task failures
   (validation, budget, agent error) are per-entry results — the call errors
@@ -2127,7 +2250,8 @@ REPL loop.
   `liveStatusLine()` supplies routine queued/running summaries under `"bg"`,
   while `doneStatusLine()` supplies unclaimed terminal work under
   `"background_done"` as a loud block such as `DONE: t3 (codex, thread
-  windows-impl) — call collect` (error/orphan states are named after the id).
+  windows-impl) — call collect` (error/timeout/orphan states are named after
+  the id).
   This dedicated key preserves `pipeline_run`'s existing boolean `"done"`
   result. Running entries are
   enriched with the last board action by matching the project-qualified
@@ -2161,9 +2285,28 @@ above); `collect` (Task 8) is the read side that surfaces `Get`/`Claim`
 results to the caller.
 
 - **States** — `taskQueued` ("queued"), `taskRunning` ("running"),
-  `taskDone` ("done"), `taskError` ("error"), `taskOrphaned` ("orphaned").
-  Queued/running are "live"; done/error/orphaned are terminal and stay
-  visible in `Snapshot` and `doneStatusLine` until claimed.
+  `taskDone` ("done"), `taskError` ("error"), `taskTimeout` ("timeout"),
+  `taskOrphaned` ("orphaned"). Queued/running are "live"; the rest are
+  terminal and stay visible in `Snapshot` and `doneStatusLine` until claimed.
+  `execute` classifies a failed run via `agent.AsTimeout`: turn-timeout kills
+  land in `timeout` with the phase (`spawn|stall|deadline`) stored on
+  `bgTask.TimeoutPhase` and persisted as `timeout_phase` in the task file.
+  The states differ in recovery, and `collect`'s note (`timeoutNote(cli,
+  phase, sawOutput)`) tells the truth per phase, CLI, and evidence: a
+  stall/deadline kill on a resume-capable CLI preserves the session and
+  workspace, so the note says dispatch to the same thread to *resume* (and
+  to check the workspace for finished work); an evidence-clean spawn kill
+  ran nothing, so the note says re-dispatch — there is no session to
+  resume; a spawn kill that SAW output (`TimeoutSawOutput`, from
+  `TimeoutError.SawOutput` — protocol drift) may have done real work, so
+  the note says check the workspace before re-dispatching; an agy kill has
+  no resumable session (PlainAdapter), so the note points at the surviving
+  workspace only. The payload also carries `timeout_phase`; both phase and
+  evidence persist to the task file (`timeout_phase`,
+  `timeout_saw_output`). `mcp_await`'s `taskHeartbeat` renders the state as
+  `⏱ timeout` (`taskLine` prints the plain state word). At startup, `cmdMCP`
+  narrates adopted prior-lifetime tasks with lost and survived-timeout
+  counts split — a preserved timeout task is not announced as a loss.
 - **Monotonic ids** — `newTaskRegistry(rootCtx, limit)` builds an empty
   registry; `Spawn` assigns ids `t1`, `t2`, … in a mutex-guarded `r.seq`
   counter, monotonic within one server lifetime. Orphans adopted from a
@@ -2205,7 +2348,7 @@ results to the caller.
   whole point of async dispatch) but are canceled the instant the `styx mcp`
   process's root context ends; there is no separate daemon or supervisor
   process, matching the project's "no daemons" rule.
-- **Claim semantics** — a finished task (done/error/orphaned) stays
+- **Claim semantics** — a finished task (done/error/timeout/orphaned) stays
   unclaimed until `Claim(id)` sets `Claimed = true`; `doneStatusLine` lists
   only unclaimed terminal tasks as a distinct `DONE: ... — call collect`
   notice, so once the caller has read a result it stops resurfacing on every
@@ -2238,15 +2381,20 @@ results to the caller.
   a reported loss, not something to resume.
 - **Startup orphan adoption** — `adoptOrphanedTaskFiles(dir, maxClaimedAge)`
   scans `dir` once at `styx mcp` startup (wired in Task 7's `cmdMCP`, using
-  `paths.TasksDir()`). Every UNCLAIMED file, regardless of the state it
-  recorded (`queued`/`running`/`done`/`error`/already-`orphaned`), is a loss:
-  the process that owned it is gone and its result — if any — lived only in
+  `paths.TasksDir()`). An UNCLAIMED file whose state is
+  `queued`/`running`/`done`/`error`/already-`orphaned` is a loss: the
+  process that owned it is gone and its result — if any — lived only in
   that process's memory. Each such file is flipped to `taskOrphaned` on disk
   (best-effort tmp+rename, narrated via `logStatus` on failure — the orphan
   is still returned in-memory even if the on-disk flip can't be persisted,
   so the next scan simply retries the flip) and returned to the caller.
-  `(*taskRegistry).adoptOrphans(files)` inserts the returned orphans into a
-  fresh registry as `o1`, `o2`, … entries so `collect` (Task 8) and the
+  **`timeout` files are the exception**: their collect payload (state,
+  error, `timeout_phase`) is fully on disk — no in-memory result was lost —
+  so they survive the restart as-is, keeping the ⏱ status and the resume
+  guidance intact exactly in the restart case where resume matters most.
+  `(*taskRegistry).adoptOrphans(files)` inserts the returned files into a
+  fresh registry as `o1`, `o2`, … entries (each keeping its file's state and
+  phase) so `collect` (Task 8) and the
   status-line piggyback report them; an orphan's `Err` explains the loss
   (`"lost when styx mcp exited (state was ...); no result — re-dispatch if
   still needed"`) so the caller knows to re-run the work, never that it will
@@ -2260,7 +2408,7 @@ results to the caller.
 `collect(wait:true)` calls share one observer: `awaitTasks` checks the
 registry every second until every fixed awaited id is terminal, streaming one
 compact progress line per change (per-task heartbeats from the activity board
-in Render vocabulary — ▸ / ⚠ / ✓ — plus ✗ for an awaited task that finished
+in Render vocabulary — ▸ / ⚠ / ✓, ⏱ for `taskTimeout` — plus ✗ for an awaited task that finished
 in `taskError` or `taskOrphaned`, one-time "tN done — collect" notices for
 unrelated completions, and the ollama watcher note when present) through the
 call's MCP progress emitter. Terminal awaited tasks are claimed and returned
@@ -2287,12 +2435,21 @@ a per-agent ring buffer capped at `recentCap` (20) entries. Each in-memory
 `recentEvent` stores both `At` and `Summary`, enabling deterministic idle/rate
 signals while keeping the watcher's prompt small. `Recent(label)` continues
 to derive the original `[]string` view, while `RecentEvents(label)` returns a
-copied timestamped view in oldest-first order. `Done(label, elapsed)` marks an
-agent finished with its total elapsed time. `Snapshot()` returns an
-`[]AgentState` (`Label`, `Last`, `LastAt`, `Done`, `Elapsed`, `Recent`) in
-first-seen order and carries the timestamped events internally for
-classification. The disk `mirrorFile` schema is unchanged: richer recent
-events never leave memory, preserving old/new `styx watch` compatibility.
+copied timestamped view in oldest-first order. `Done(label, elapsed, outcome)`
+marks an agent finished with its total elapsed time and terminal outcome —
+`OutcomeOK`/`OutcomeError`/`OutcomeTimeout` constants; `""` (legacy) reads as
+OK — because a finished agent is not necessarily a successful one. `Snapshot()`
+returns an `[]AgentState` (`Label`, `Last`, `LastAt`, `Done`, `Outcome`,
+`Elapsed`, `Recent`) in first-seen order and carries the timestamped events
+internally for classification. The disk `mirrorFile` gains only an
+`outcome,omitempty` field per state (absent = OK), so pre-outcome mirrors
+stay loadable and old readers ignore the new key; richer recent events never
+leave memory. `Render` shows a finished agent as `✓ done (<elapsed>)`,
+`✗ failed (<elapsed>)`, or `⏱ timeout (<elapsed>)` by outcome, so `styx
+watch` and `collect` can no longer disagree about whether a task succeeded.
+Only `OutcomeOK` and `""` render ✓ — an outcome `Render` doesn't know (a
+future value, a corrupted mirror) fails closed as `✗ <outcome> (<elapsed>)`
+rather than masquerading as success.
 Labels are opaque keys: the
 `agent.Manager` writes project-namespaced ones (`agent.BoardLabel` →
 `"<projectID>/<thread>"`) so the single board shared across projects never

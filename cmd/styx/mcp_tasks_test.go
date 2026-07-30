@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/ishaanbatra/styx/internal/agent"
 	"github.com/ishaanbatra/styx/internal/mcpserver"
 	"github.com/ishaanbatra/styx/internal/memguard"
 )
@@ -548,5 +550,130 @@ func TestOrphanPruneOldClaimedFiles(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "run-old.json")); !os.IsNotExist(err) {
 		t.Fatal("claimed file older than 7 days must be pruned")
+	}
+}
+
+// TestRegistryTimeoutState: a dispatch that dies to a turn timeout lands in
+// the distinct "timeout" terminal state (not "error"), collect carries the
+// resume note, and the state is terminal for await/status purposes.
+func TestRegistryTimeoutState(t *testing.T) {
+	r := newTaskRegistry(context.Background(), 1, nil)
+	terr := fmt.Errorf("dispatch claude: %w",
+		&agent.TimeoutError{CLI: "claude", Phase: agent.TimeoutStall, Limit: 15 * time.Minute})
+	id, _ := r.Spawn(taskSpec{ProjectID: "p1", Thread: "a", CLI: "claude", Risk: "edit"},
+		func(context.Context, string) (map[string]any, error) { return nil, terr })
+	waitFor(t, "timeout state", func() bool { return state(r, id) == taskTimeout })
+
+	if !isTerminal(taskTimeout) {
+		t.Error("taskTimeout must be terminal")
+	}
+	tk, _ := r.Get(id)
+	out := collectOne(r, tk)
+	if out["status"] != taskTimeout {
+		t.Errorf("collect status = %v, want %q", out["status"], taskTimeout)
+	}
+	note, _ := out["note"].(string)
+	if !strings.Contains(note, "resume") {
+		t.Errorf("collect note = %q, want resume guidance", note)
+	}
+	if tk2, _ := r.Get(id); !tk2.Claimed {
+		t.Error("collect must claim the timed-out task")
+	}
+}
+
+// TestRegistryTimeoutNoteByPhase: the collect note must tell the truth per
+// phase, CLI, and evidence — an evidence-clean spawn timeout has nothing to
+// resume (nothing ran), but a spawn kill that SAW output (protocol drift) may
+// have done real work and must not claim otherwise; an agy timeout has no
+// resumable session either (only the workspace survives); and only
+// stall/deadline kills on resume-capable CLIs earn the resume note.
+func TestRegistryTimeoutNoteByPhase(t *testing.T) {
+	cases := []struct {
+		name       string
+		cli        string
+		phase      agent.TimeoutPhase
+		sawOutput  bool
+		wantNote   string
+		rejectNote string
+	}{
+		{"spawn-nothing-ran", "claude", agent.TimeoutSpawn, false, "re-dispatch", "resume"},
+		{"spawn-drift-saw-output", "claude", agent.TimeoutSpawn, true, "workspace", "nothing ran"},
+		{"agy-no-resume", "agy", agent.TimeoutStall, false, "workspace", "dispatch to the same thread to resume"},
+		{"deadline-resumable", "codex", agent.TimeoutDeadline, false, "resume", ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			r := newTaskRegistry(context.Background(), 1, nil)
+			terr := fmt.Errorf("dispatch %s: %w", c.cli,
+				&agent.TimeoutError{CLI: c.cli, Phase: c.phase, Limit: time.Minute, SawOutput: c.sawOutput})
+			id, _ := r.Spawn(taskSpec{ProjectID: "p1", Thread: "a", CLI: c.cli, Risk: "edit"},
+				func(context.Context, string) (map[string]any, error) { return nil, terr })
+			waitFor(t, "timeout state", func() bool { return state(r, id) == taskTimeout })
+			tk, _ := r.Get(id)
+			out := collectOne(r, tk)
+			note, _ := out["note"].(string)
+			if !strings.Contains(note, c.wantNote) {
+				t.Errorf("note = %q, want containing %q", note, c.wantNote)
+			}
+			if c.rejectNote != "" && strings.Contains(note, c.rejectNote) {
+				t.Errorf("note = %q, must not contain %q", note, c.rejectNote)
+			}
+			if got, _ := out["timeout_phase"].(string); got != string(c.phase) {
+				t.Errorf("timeout_phase = %q, want %q", got, c.phase)
+			}
+		})
+	}
+}
+
+// TestAdoptPreservesTimeoutState: a timed-out task from a previous server
+// lifetime is fully reconstructible from its state file (state, error, phase)
+// — flipping it to "orphaned" would erase the ⏱ status and the resume
+// guidance exactly in the restart case where resume matters most.
+func TestAdoptPreservesTimeoutState(t *testing.T) {
+	dir := t.TempDir()
+	tf := taskFile{
+		RunID: "task-t9-claude-x", ID: "t9", State: taskTimeout,
+		ProjectID: "p1", Thread: "claude", CLI: "claude", Risk: "edit",
+		Created: time.Now().Add(-time.Hour), Finished: time.Now().Add(-30 * time.Minute),
+		Err: "claude stalled: no output for 15m0s", TimeoutPhase: "stall",
+	}
+	b, _ := json.MarshalIndent(tf, "", "  ")
+	if err := os.WriteFile(filepath.Join(dir, tf.RunID+".json"), b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	adopted := adoptOrphanedTaskFiles(dir, 24*time.Hour)
+	if len(adopted) != 1 {
+		t.Fatalf("adopted %d files, want 1", len(adopted))
+	}
+	if adopted[0].State != taskTimeout {
+		t.Fatalf("adopted state = %q, want %q preserved across restart", adopted[0].State, taskTimeout)
+	}
+	if adopted[0].Err != tf.Err {
+		t.Errorf("adopted err = %q, want original preserved", adopted[0].Err)
+	}
+	r := newTaskRegistry(context.Background(), 1, nil)
+	r.adoptOrphans(adopted)
+	tk, ok := r.Get("o1")
+	if !ok || tk.State != taskTimeout || tk.TimeoutPhase != "stall" {
+		t.Fatalf("adopted task = %+v, want timeout state with stall phase", tk)
+	}
+	out := collectOne(r, tk)
+	if out["status"] != taskTimeout {
+		t.Errorf("collect status = %v, want %q", out["status"], taskTimeout)
+	}
+	if note, _ := out["note"].(string); !strings.Contains(note, "resume") {
+		t.Errorf("collect note = %q, want resume guidance to survive the restart", note)
+	}
+}
+
+// TestRegistryPlainErrorStaysError: non-timeout failures keep the error state.
+func TestRegistryPlainErrorStaysError(t *testing.T) {
+	r := newTaskRegistry(context.Background(), 1, nil)
+	id, _ := r.Spawn(taskSpec{ProjectID: "p1", Thread: "a", CLI: "claude", Risk: "edit"},
+		func(context.Context, string) (map[string]any, error) { return nil, errors.New("boom") })
+	waitFor(t, "error state", func() bool { return state(r, id) == taskError })
+	tk, _ := r.Get(id)
+	if out := collectOne(r, tk); out["note"] != nil {
+		t.Errorf("plain errors must not carry the resume note, got %v", out["note"])
 	}
 }

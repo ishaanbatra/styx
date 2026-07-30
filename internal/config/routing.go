@@ -73,7 +73,17 @@ type ChannelCap struct {
 	CapPct          float64 `toml:"cap_pct"`
 	MessagesPer5h   int     `toml:"messages_per_5h"`
 	MessagesPerWeek int     `toml:"messages_per_week"`
-	TimeoutMinutes  int     `toml:"timeout_minutes"`
+	// TimeoutMinutes bounds CLI-verb channel sends (0 = 10m default in app
+	// wiring). Agent turns fall back to it when TurnTimeoutMinutes is unset,
+	// preserving configs written before the keys were split.
+	TimeoutMinutes int `toml:"timeout_minutes"`
+	// TurnTimeoutMinutes is the agent-turn wall-clock backstop (0 = styx
+	// defaults: 120m cloud, 30m agy). Generous on purpose — the stall
+	// watchdog, not the clock, is the primary hang detector.
+	TurnTimeoutMinutes int `toml:"turn_timeout_minutes"`
+	// StallMinutes is the no-output kill for streaming agent turns (0 = 15m
+	// default; ignored for agy, which has no event stream).
+	StallMinutes int `toml:"stall_minutes"`
 }
 
 // BrainConfig configures the REPL's local routing brain.

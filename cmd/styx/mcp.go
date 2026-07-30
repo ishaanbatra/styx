@@ -640,7 +640,22 @@ func cmdMCP(a *app, args []string) error {
 		d.reg.dir = dir
 		if orphans := adoptOrphanedTaskFiles(dir, 7*24*time.Hour); len(orphans) > 0 {
 			d.reg.adoptOrphans(orphans)
-			logStatus("%d background task(s) from a previous session were lost — collect reports them", len(orphans))
+			lost, kept := 0, 0
+			for _, tf := range orphans {
+				if tf.State == taskTimeout {
+					kept++ // timeout tasks survive the restart intact — not a loss
+				} else {
+					lost++
+				}
+			}
+			switch {
+			case kept == 0:
+				logStatus("%d background task(s) from a previous session were lost — collect reports them", lost)
+			case lost == 0:
+				logStatus("%d timed-out background task(s) survived the restart — collect reports them with resume guidance", kept)
+			default:
+				logStatus("%d background task(s) from a previous session were lost and %d timed-out task(s) survived — collect reports them", lost, kept)
+			}
 		}
 	}
 	tools := withBackgroundStatus(append(mcpTools(a), conductorTools(d)...), d.reg)

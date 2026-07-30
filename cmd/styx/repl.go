@@ -52,7 +52,7 @@ type replSession struct {
 	summarize    func(ctx context.Context, text string) (string, error) // cheap local summarizer
 	thresholdPct float64                                                // = a.routing.Brain.ContextThresholdPct
 	distillModel string                                                 // = a.routing.Tiers["haiku"]
-	timeout      time.Duration                                          // computed claude subprocess budget
+	limits       map[string]agent.CLILimits                             // per-CLI turn limits (backstop + stall) from routing.toml
 	brain        brain.Brain
 	glob         *memory.Store // cross-project
 	emb          memory.Embedder
@@ -155,7 +155,8 @@ func (s *replSession) bind(p config.Project) (*boundProject, error) {
 		Summarize:    s.summarize,
 		ThresholdPct: s.thresholdPct,
 		DistillModel: s.distillModel,
-		Timeout:      s.timeout,
+		Limits:       s.limits,
+		FirstEvent:   agent.DefaultFirstEventTimeout,
 		Logf:         logStatus,
 		Board:        s.board,
 	}
@@ -733,10 +734,6 @@ func newREPLSession(a *app, repos ...string) (*replSession, func(), error) {
 		return resp.Text, err
 	}
 
-	timeout := 10 * time.Minute
-	if a.routing.Budget.Claude.TimeoutMinutes > 0 {
-		timeout = time.Duration(a.routing.Budget.Claude.TimeoutMinutes) * time.Minute
-	}
 	runID := pipeline.NewRunID("repl-" + seed.Name)
 
 	b := &brain.Ollama{
@@ -757,7 +754,7 @@ func newREPLSession(a *app, repos ...string) (*replSession, func(), error) {
 		summarize:    summarize,
 		thresholdPct: a.routing.Brain.ContextThresholdPct,
 		distillModel: a.routing.Tiers["haiku"],
-		timeout:      timeout,
+		limits:       agentLimits(a.routing),
 		brain:        b,
 		glob:         glob,
 		emb:          emb,
