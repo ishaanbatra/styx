@@ -140,6 +140,53 @@ func ClaudeHostSession(projectsDir, workdir, sessionID string) (HostSession, boo
 	return hs, true
 }
 
+// CodexRolloutMessages extracts the conversation's user/assistant text from
+// a codex rollout file, in order — the raw material for a local-model
+// handoff summary (codex has no headless fork, so chat renders the summary
+// over the transcript instead of asking the session). Lines are prefixed
+// "user:" / "assistant:".
+func CodexRolloutMessages(sessionsDir, sessionID string) ([]string, bool) {
+	matches, err := filepath.Glob(filepath.Join(sessionsDir, "*", "*", "*", "rollout-*"+sessionID+".jsonl"))
+	if err != nil || len(matches) == 0 {
+		return nil, false
+	}
+	path := matches[len(matches)-1]
+
+	type rolloutLine struct {
+		Type    string `json:"type"`
+		Payload struct {
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		} `json:"payload"`
+	}
+	var msgs []string
+	scan := func(line []byte) {
+		var l rolloutLine
+		if json.Unmarshal(line, &l) != nil || l.Type != "event_msg" || l.Payload.Message == "" {
+			return
+		}
+		switch l.Payload.Type {
+		case "user_message":
+			msgs = append(msgs, "user: "+l.Payload.Message)
+		case "agent_message":
+			msgs = append(msgs, "assistant: "+l.Payload.Message)
+		}
+	}
+	if !scanLines(path, scan) || len(msgs) == 0 {
+		return nil, false
+	}
+	return msgs, true
+}
+
+// CodexSessionsDir is the production location of codex rollout files.
+func CodexSessionsDir() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".codex", "sessions"), nil
+}
+
 // HostSessionFor reads the real host record for one CLI's session, resolving
 // the CLIs' actual on-disk locations. Only claude and codex keep session
 // records; other CLIs report not-found.

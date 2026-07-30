@@ -61,6 +61,18 @@ func (t *Thread) Snapshot() ThreadState {
 	}
 }
 
+// Reseed retires the thread's live session, storing the handoff summary the
+// next turn seeds a fresh session from (chat handoff; sibling of the
+// Manager's distill-and-restart, which mutates the same fields internally).
+func (t *Thread) Reseed(summary string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.LastDistillation = summary
+	t.SessionID = ""
+	t.ContextTokens = 0
+	t.ContextWindow = 0
+}
+
 // MarshalJSON locks before encoding so ThreadStore.Save (which may run
 // concurrently with a background dispatch's in-place field mutations) never
 // reads a torn Thread.

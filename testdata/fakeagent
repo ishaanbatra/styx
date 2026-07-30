@@ -22,6 +22,9 @@
 #                          deltas, must still count as life)
 #   FAKEAGENT_LINGER       sleep N seconds after the result event, before
 #                          exiting (result-disarms-stall tests)
+#   FAKEAGENT_FORK_TEXT    when --fork-session is among the args, emit one
+#                          plain-JSON result doc with this text and exit
+#                          (chat handoff fork-extraction tests)
 #   FAKEAGENT_DENY_TOOL    emit one permission_denials entry with this tool
 #                          name on the result line (chat denial-surfacing
 #                          tests)
@@ -64,6 +67,13 @@ if [ "$FAKEAGENT_FAIL_RESUME" = "1" ]; then
 fi
 S=${FAKEAGENT_SESSION:-sess-1}
 T=${FAKEAGENT_TEXT:-ok}
+for a in "$@"; do
+  if [ "$a" = "--fork-session" ]; then
+    # claude fork-summary extraction: single JSON doc, throwaway session id.
+    echo "{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"${FAKEAGENT_FORK_TEXT:-fork summary}\",\"session_id\":\"fork-$S\",\"is_error\":false}"
+    exit 0
+  fi
+done
 IN=${FAKEAGENT_IN:-100}
 OUT=${FAKEAGENT_OUT:-20}
 if [ -n "$FAKEAGENT_SLEEP" ]; then

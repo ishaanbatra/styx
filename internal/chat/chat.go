@@ -30,9 +30,17 @@ type Options struct {
 	Timeout    time.Duration      // per-turn wall-clock backstop; 0 = none
 	Stall      time.Duration      // per-turn no-output kill; 0 = disabled
 	Adapter    agent.Adapter      // override for tests; nil = production adapter for the host
+	HandoffPct float64            // context fill that triggers handoff; 0 = DefaultHandoffPct
 	// HostInfo senses the live session's real context fill from the host
 	// CLI's on-disk records; nil = agent.HostSessionFor (tests stub it).
 	HostInfo func(cli, workdir, sessionID string) (agent.HostSession, bool)
+	// Summarize renders a codex handoff summary over the rollout transcript
+	// with a local model (ollama); nil = fall back to one appended
+	// summarization turn.
+	Summarize func(ctx context.Context, text string) (string, error)
+	// CodexSessionsDir overrides the rollout location for tests; "" =
+	// ~/.codex/sessions.
+	CodexSessionsDir string
 }
 
 // Conversation is one chat: a host-sticky thread resumed turn by turn. Turns
@@ -112,6 +120,7 @@ func (c *Conversation) SessionID() string {
 func (c *Conversation) Turn(ctx context.Context, msg string, onEvent func(agent.Event)) (agent.TurnResult, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	msg = c.seedMessage(msg)
 	run := &agent.Runner{
 		Adapter:           c.adapter,
 		Thread:            c.thread,
@@ -126,6 +135,21 @@ func (c *Conversation) Turn(ctx context.Context, msg string, onEvent func(agent.
 		err = fmt.Errorf("save chat thread: %w", serr)
 	}
 	return res, err
+}
+
+// seedMessage prepends the stored handoff summary when this turn starts a
+// fresh session after a handoff — the new session inherits the retired
+// one's state without a visible extra turn.
+func (c *Conversation) seedMessage(msg string) string {
+	st := c.thread.Snapshot()
+	if st.SessionID != "" || st.LastDistillation == "" {
+		return msg
+	}
+	seed := "Handoff from the previous session of this conversation:\n" + st.LastDistillation
+	if c.opts.WorkDir != "" {
+		seed += "\n\nWorking directory: " + c.opts.WorkDir
+	}
+	return seed + "\n\n" + msg
 }
 
 // turnArgs are the pinned per-turn extra flags. Codex always gets

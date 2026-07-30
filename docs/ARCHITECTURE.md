@@ -796,7 +796,9 @@ non-resume CLIs, last distillation checkpoint, context-token meter, turn count,
 and update timestamp. Stores are created lazily and saved with tmp+rename.
 `Thread.Snapshot()` returns a torn-free `ThreadState` copy of the scalar
 fields under the thread lock for readers outside the package (chat, status
-surfaces).
+surfaces), and `Thread.Reseed(summary)` retires the live session — storing
+the handoff summary in `LastDistillation` and clearing session id and
+meters — for chat's handoff engine.
 
 `Runner` executes one turn by spawning the adapter's CLI with an optional
 working directory and a three-layer turn-limit policy designed so healthy
@@ -875,9 +877,11 @@ intervals after init — liveness-not-events tests), `FAKEAGENT_LINGER`
 `FAKEAGENT_TRAP_TERM` (ignore SIGTERM — late-output and graceful-kill
 tests), `FAKEAGENT_CHILD_PIDFILE` (spawn a SIGTERM-ignoring background
 child and write its pid — the process-group SIGKILL escalation test kills
-it and asserts it died), and `FAKEAGENT_DENY_TOOL` (emit one
+it and asserts it died), `FAKEAGENT_DENY_TOOL` (emit one
 `permission_denials` entry on the result line — chat denial-surfacing
-tests).
+tests), and `FAKEAGENT_FORK_TEXT` (when `--fork-session` is among the args,
+emit one plain-JSON result doc with this text and exit — chat handoff
+fork-extraction tests).
 
 `Thread` and `ThreadStore` guard against the concurrency B1 background
 dispatch introduces: a background task's goroutine can call `Manager.Dispatch`
@@ -995,6 +999,10 @@ and the thread's `ContextTokens`/`ContextWindow` (new field, additive JSON)
 replace styx's drift-prone per-turn token sums. `StatusLines` and
 `maybeDistill` prefer the sensed window over the adapter's guess — the fix
 for `thread_status` context percentages that once read >2000%.
+`CodexRolloutMessages` extracts a rollout file's ordered
+`user_message`/`agent_message` text (prefixed `user:`/`assistant:`) — the
+raw material for chat's local-model codex handoff summary — and
+`CodexSessionsDir` names the production rollout location.
 
 **Detached turns (`internal/agent/detached.go`,
 `detach_unix.go`/`detach_windows.go`).** The survival half of background
@@ -1078,6 +1086,21 @@ both verified against the hosts' own meters), the thread's runner meter is
 the fallback when records are unreadable, and the adapter's window fills a
 missing denominator. No PTY anywhere — polling files is the verified
 design. `Options.HostInfo` stubs the sensor in tests.
+
+Handoff (handoff.go): `NeedsHandoff` compares `ContextPct` against
+`Options.HandoffPct` (default 80% — safely below both hosts' own
+auto-compaction) after a turn completes, never mid-turn. `Handoff` extracts
+a summary and retires the session: claude via
+`claude -p --resume <sid> --fork-session --output-format json` (verified to
+leave the original transcript byte-identical; the fork's session id is
+discarded), codex via `Options.Summarize` (ollama) rendered over
+`agent.CodexRolloutMessages` — no codex turn burned — falling back to one
+appended summarization turn on the session being retired when the
+transcript or the hook is unavailable. `Thread.Reseed` stores the summary
+in `LastDistillation` and clears the session; the next `Turn` prepends a
+"Handoff from the previous session" seed (plus working directory) so the
+fresh session inherits state without a visible extra turn. The frontend
+narrates the one-line notice; the engine is silent.
 
 Chat turns never pre-grant permissions: claude runs WITHOUT
 `--dangerously-skip-permissions` — un-preapproved tool calls are denied by
