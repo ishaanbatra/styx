@@ -5,11 +5,17 @@ package chat
 // <sid>` is Remote Control's OWN resume surface — combining
 // `--remote-control` with `--resume` is not a documented path (verified).
 //
-// GATED WORK: whether a headless-built session shows its history on the
-// phone is the design's one unverified assumption (phone test 2, manual).
-// Callers gate this behind [chat] rc_enabled; if the test fails, the
-// promotion still uses this path but must re-seed — the architecture does
-// not change.
+// GATED WORK — test result 2026-07-30: this promotion path DOES NOT work
+// for headless-built sessions. `remote-control --session-id` looks the id
+// up SERVER-side, and the server only knows its own session namespace
+// (`session_01…`), not local transcript UUIDs — the lookup fails before
+// any phone is involved ("could not reach the server to look up session",
+// a misleading message: baseline `claude remote-control` connects fine
+// from the same shell, no TTY needed). The relay must move to the spec's
+// re-seed fallback: spawn a fresh remote-control server (which pre-creates
+// a server-side session in the cwd) seeded via the handoff summary, and
+// hand THAT to the phone. [chat] rc_enabled stays false until the re-seed
+// path lands; the architecture does not change.
 
 import (
 	"context"

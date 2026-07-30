@@ -5,7 +5,7 @@ owns:
   - "testdata/**"
   - "eval/**"
   - "e2e/**"
-last_verified: 2026-07-30 # chat permission mediation (Option A): --settings profile + allow once/always/deny retry, codex /grant writes; structured agent.Denial
+last_verified: 2026-07-30 # rc gate resolved negative: --session-id is a server-side lookup that can't see local headless sessions; relay needs the re-seed path
 ---
 
 # Styx Architecture
@@ -1008,9 +1008,15 @@ rc_enabled`) promotes the live claude session to a Remote Control server —
 Control's own resume surface (combining `--remote-control` with `--resume`
 is not a documented path) — as a visible foreground child holding the
 conversation's single-owner lock, so no turn interleaves with the phone's.
-GATED WORK: whether a headless-built session shows history on the phone is
-the one unverified assumption (manual phone test 2); the flag default
-stays off until it passes. Config: `[chat]` in routing.toml
+GATED WORK — resolved negative 2026-07-30: the promotion path fails for
+headless-built sessions before any phone is involved. `--session-id` is a
+SERVER-side lookup, and the server only knows its own `session_01…`
+namespace, not local transcript UUIDs (the "could not reach the server"
+error is misleading — baseline `claude remote-control` connects fine from
+the same shell, and needs no TTY). The relay must move to the spec's
+re-seed fallback: spawn a fresh remote-control server (it pre-creates a
+server-side session in the cwd) seeded via the handoff summary.
+`rc_enabled` stays false until that lands. Config: `[chat]` in routing.toml
 (`ChatConfig`: `host` defaulting to `[conductor] host`,
 `handoff_threshold_pct` defaulting to the package's 80, `rc_enabled`).
 
