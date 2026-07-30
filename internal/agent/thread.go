@@ -30,6 +30,7 @@ type Thread struct {
 	Summary          string    `json:"summary,omitempty"`           // rolling summary for non-resume CLIs
 	LastDistillation string    `json:"last_distillation,omitempty"` // checkpoint for restart/recovery
 	ContextTokens    int       `json:"context_tokens"`
+	ContextWindow    int       `json:"context_window,omitempty"` // host-sensed window; 0 = use the adapter's
 	Turns            int       `json:"turns"`
 	UpdatedAt        time.Time `json:"updated_at"`
 }

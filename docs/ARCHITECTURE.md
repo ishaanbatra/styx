@@ -5,7 +5,7 @@ owns:
   - "testdata/**"
   - "eval/**"
   - "e2e/**"
-last_verified: 2026-07-30 # turn-limit lifecycle finish: line-liveness, group-SIGKILL escalation, evidence-gated retry, phase-aware notes, config split
+last_verified: 2026-07-30 # host-session sensing (model backfill, real context), queued_s/run split, codex worktree sandbox pre-flight
 ---
 
 # Styx Architecture
@@ -953,6 +953,38 @@ embedder/store are configured, clears the session ID, and starts the next turn
 fresh. `StatusLines` renders compact thread state for the brain and `/status`.
 `Handoff` opens an interactive Claude session for an existing Claude thread and
 then best-effort ingests a summary back into thread state and memory.
+
+**Host-session sensing (`internal/agent/hostsession.go`).** The host CLIs
+keep their own on-disk session records — claude's project transcripts under
+`~/.claude/projects/<munged-workdir>/<session-id>.jsonl` (last assistant
+message: `message.model` + `usage`, where input + cache creation + cache
+reads + output is the context as the model sees it) and codex's rollout
+files under `~/.codex/sessions/YYYY/MM/DD/rollout-*-<session-id>.jsonl`
+(`turn_context.model`, `token_count.last_token_usage`, `task_started.
+model_context_window`). `HostSessionFor(cli, workdir, sessionID)` reads them
+into a `HostSession{Model, ContextTokens, ContextWindow}`; the parsers
+(`ClaudeHostSession`/`CodexHostSession`) take their base dirs as parameters
+so tests use fixture files. After every successful turn `Manager.senseHost`
+(via the `Manager.HostInfo` hook, wired to `HostSessionFor` by the REPL and
+conductor; nil in unit tests) adopts the host's numbers: `TurnResult.Model`
+is backfilled when the dispatch named no model — flowing into the result
+map, the outcome row (`finishDispatch`), and the budget event (`record`) —
+and the thread's `ContextTokens`/`ContextWindow` (new field, additive JSON)
+replace styx's drift-prone per-turn token sums. `StatusLines` and
+`maybeDistill` prefer the sensed window over the adapter's guess — the fix
+for `thread_status` context percentages that once read >2000%.
+
+**Codex sandbox pre-flight (`internal/agent/worktree.go`).** Codex's
+workspace-write sandbox scopes writes to the working directory, but a linked
+git worktree's real git dir lives in the MAIN repo's `.git/worktrees/<name>`
+— outside that scope — so commits from a worktree-rooted project silently
+fail. `gitMainWorktreeRoot` detects the layout deterministically (a bounded
+`git rev-parse --git-common-dir` resolving outside the project); for
+edit-risk codex dispatches `Manager.Dispatch` widens the sandbox with
+`--add-dir <main-root>` (`codexSandboxRoots`, resolved once per Manager and
+narrated via `Logf`). Read-risk dispatches never widen the sandbox. The
+sandbox also has no network — codex agents cannot `git push`; the dispatch
+tool description points publication at the ship pathway.
 
 ## Budget (internal/budget)
 
@@ -1988,7 +2020,14 @@ REPL loop.
   string) and `duration_s` (wall-clock seconds since a `start := time.Now()`
   taken right after arg validation, rounded via
   `math.Round(time.Since(start).Seconds()*10)/10` to one decimal) alongside
-  `{cli, text}`. `cli: mlx` follows the same synchronous one-shot accounting
+  `{cli, text}`. For registry-spawned dispatches (awaited, background, and
+  parallel alike) `dispatchMeta.Start` is re-stamped at `runFn` entry, so
+  `duration_s` is run-only; queue wait is reported separately as `queued_s`
+  (`queuedSeconds`, `Started−Created`, still-queued time while live) on
+  every `collectOne` payload. `finishDispatch` backfills an empty
+  `meta.Model` from `TurnResult.Model` (the host-sensed actual model — see
+  "Host-session sensing" under Agent threads) in both the result map and
+  the outcome row. `cli: mlx` follows the same synchronous one-shot accounting
   path through `a.channels["mlx"]`; an empty model resolves to the MLX
   adapter default. Neither local one-shot is accepted by `dispatch_parallel`
   or as a background dispatch, and both **reject** `timeout_minutes`/

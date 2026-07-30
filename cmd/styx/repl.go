@@ -157,6 +157,7 @@ func (s *replSession) bind(p config.Project) (*boundProject, error) {
 		DistillModel: s.distillModel,
 		Limits:       s.limits,
 		FirstEvent:   agent.DefaultFirstEventTimeout,
+		HostInfo:     agent.HostSessionFor,
 		Logf:         logStatus,
 		Board:        s.board,
 	}

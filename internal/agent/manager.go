@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ishaanbatra/styx/internal/activity"
@@ -46,18 +47,22 @@ type Manager struct {
 	RunID        string // session run-id; tags budget events
 	Threads      *ThreadStore
 	Adapters     map[string]Adapter
-	Budget       *budget.Tracker                                        // nil ok (tests)
-	Mem          *memory.Store                                          // nil ok; distillations land here
-	Emb          memory.Embedder                                        // nil ok
-	Summarize    func(ctx context.Context, text string) (string, error) // cheap local summarizer
-	ThresholdPct float64                                                // distill when context exceeds this percent of window
-	DistillModel string                                                 // model for distill turns (haiku tier)
-	Timeout      time.Duration                                          // wall-clock backstop for CLIs without a Limits entry
-	Limits       map[string]CLILimits                                   // per-CLI turn limits; nil ok
-	FirstEvent   time.Duration                                          // hung-spawn watchdog for streaming CLIs; 0 = disabled
-	OnCompact    func(threadName string)                                // REPL shows "thread compacted"; may be nil
-	Logf         func(format string, args ...any)                       // non-fatal bookkeeping errors; nil ok
-	Board        *activity.Board                                        // liveness board for /watch + heartbeat; nil ok
+	Budget       *budget.Tracker                                          // nil ok (tests)
+	Mem          *memory.Store                                            // nil ok; distillations land here
+	Emb          memory.Embedder                                          // nil ok
+	Summarize    func(ctx context.Context, text string) (string, error)   // cheap local summarizer
+	ThresholdPct float64                                                  // distill when context exceeds this percent of window
+	DistillModel string                                                   // model for distill turns (haiku tier)
+	Timeout      time.Duration                                            // wall-clock backstop for CLIs without a Limits entry
+	Limits       map[string]CLILimits                                     // per-CLI turn limits; nil ok
+	FirstEvent   time.Duration                                            // hung-spawn watchdog for streaming CLIs; 0 = disabled
+	OnCompact    func(threadName string)                                  // REPL shows "thread compacted"; may be nil
+	Logf         func(format string, args ...any)                         // non-fatal bookkeeping errors; nil ok
+	Board        *activity.Board                                          // liveness board for /watch + heartbeat; nil ok
+	HostInfo     func(cli, workdir, sessionID string) (HostSession, bool) // host-session sensor (HostSessionFor); nil disables
+
+	wtOnce  sync.Once // lazy one-time git-worktree layout detection
+	wtRoots []string  // extra --add-dir roots for edit-risk codex dispatches
 }
 
 // limitsFor resolves one CLI's turn limits, falling back to the legacy
@@ -112,6 +117,12 @@ func (m *Manager) Dispatch(ctx context.Context, spec DispatchSpec, onEvent func(
 		OnEvent: onEvent, Board: m.Board, Label: label}
 
 	extra := append(append([]string{}, spec.Extra...), addDirArgs(spec.ExtraRoots)...)
+	if spec.CLI == "codex" && !spec.ReadOnly {
+		// Sandbox pre-flight: a linked-worktree project's git dir lives in
+		// the main repo, outside codex's workspace-write scope — grant it or
+		// the agent's commits silently fail.
+		extra = append(extra, addDirArgs(m.codexSandboxRoots(ctx))...)
+	}
 	msg := m.seedMessage(th, ad, spec.Message)
 	th.mu.Lock()
 	sidBefore := th.SessionID
@@ -151,6 +162,9 @@ func (m *Manager) Dispatch(ctx context.Context, spec DispatchSpec, onEvent func(
 			}
 		}
 	}
+	if err == nil {
+		m.senseHost(spec.CLI, th, &res)
+	}
 	m.record(ctx, spec, res, err)
 	if m.Board != nil {
 		m.Board.Done(label, time.Since(start), outcomeFor(err))
@@ -167,6 +181,35 @@ func (m *Manager) Dispatch(ctx context.Context, spec DispatchSpec, onEvent func(
 		return res, fmt.Errorf("save threads: %w", err)
 	}
 	return res, nil
+}
+
+// senseHost adopts the host CLI's own session record after a successful
+// turn: the model it actually used (backfilling results whose dispatch named
+// none) and the real context size/window, replacing styx's drift-prone
+// per-turn token sums — the fix for thread_status percentages that once read
+// >2000%. Best-effort: no sensor or no record leaves the meter's values.
+func (m *Manager) senseHost(cli string, th *Thread, res *TurnResult) {
+	if m.HostInfo == nil {
+		return
+	}
+	th.mu.Lock()
+	sid := th.SessionID
+	th.mu.Unlock()
+	hs, ok := m.HostInfo(cli, m.Project.Path, sid)
+	if !ok {
+		return
+	}
+	if res.Model == "" {
+		res.Model = hs.Model
+	}
+	th.mu.Lock()
+	if hs.ContextTokens > 0 {
+		th.ContextTokens = hs.ContextTokens
+	}
+	if hs.ContextWindow > 0 {
+		th.ContextWindow = hs.ContextWindow
+	}
+	th.mu.Unlock()
 }
 
 // outcomeFor maps a dispatch error to the board's terminal outcome so watch
@@ -227,10 +270,14 @@ func (m *Manager) record(ctx context.Context, spec DispatchSpec, res TurnResult,
 			kind = "timeout"
 		}
 	}
+	model := spec.Model
+	if model == "" {
+		model = res.Model // host-sensed actual model (senseHost); "" if unsensed
+	}
 	if err := m.Budget.Record(ctx, budget.Event{
 		Channel:   spec.CLI,
 		Verb:      "thread",
-		Model:     spec.Model,
+		Model:     model,
 		TokensIn:  res.InputTokens,
 		TokensOut: res.OutputTokens,
 		Success:   sendErr == nil,
@@ -251,11 +298,15 @@ func (m *Manager) maybeDistill(ctx context.Context, th *Thread, ad Adapter) {
 	th.mu.Lock()
 	sid := th.SessionID
 	ctxTokens := th.ContextTokens
+	win := th.ContextWindow // host-sensed; more honest than the adapter's guess
 	th.mu.Unlock()
-	if !ad.SupportsResume() || sid == "" || ad.ContextWindow() <= 0 || m.ThresholdPct <= 0 {
+	if win <= 0 {
+		win = ad.ContextWindow()
+	}
+	if !ad.SupportsResume() || sid == "" || win <= 0 || m.ThresholdPct <= 0 {
 		return
 	}
-	pct := float64(ctxTokens) / float64(ad.ContextWindow()) * 100
+	pct := float64(ctxTokens) / float64(win) * 100
 	if pct < m.ThresholdPct {
 		return
 	}
@@ -329,6 +380,7 @@ func (m *Manager) StatusLines() []string {
 		cli   string
 		turns int
 		ctx   int
+		win   int // host-sensed window; 0 = use the adapter's
 	}
 	m.Threads.mu.Lock()
 	names := make([]string, 0, len(m.Threads.Threads))
@@ -340,7 +392,7 @@ func (m *Manager) StatusLines() []string {
 	for _, n := range names {
 		th := m.Threads.Threads[n]
 		th.mu.Lock()
-		rows[n] = row{cli: th.CLI, turns: th.Turns, ctx: th.ContextTokens}
+		rows[n] = row{cli: th.CLI, turns: th.Turns, ctx: th.ContextTokens, win: th.ContextWindow}
 		th.mu.Unlock()
 	}
 	m.Threads.mu.Unlock()
@@ -351,6 +403,9 @@ func (m *Manager) StatusLines() []string {
 		win := 200000
 		if ad, ok := m.Adapters[r.cli]; ok && ad.ContextWindow() > 0 {
 			win = ad.ContextWindow()
+		}
+		if r.win > 0 {
+			win = r.win // the host's own number beats the adapter's guess
 		}
 		pct := float64(r.ctx) / float64(win) * 100
 		out = append(out, fmt.Sprintf("%s (%s): %d turns, context %.0f%%", n, r.cli, r.turns, pct))

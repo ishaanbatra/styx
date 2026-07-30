@@ -19,6 +19,7 @@ type TurnResult struct {
 	Text         string
 	InputTokens  int
 	OutputTokens int
+	Model        string // model the host actually used, when its records say ("" otherwise)
 }
 
 // errPostResultCut cancels a turn whose output is complete but whose process

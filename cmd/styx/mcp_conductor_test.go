@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/ishaanbatra/styx/internal/activity"
+	"github.com/ishaanbatra/styx/internal/agent"
 	"github.com/ishaanbatra/styx/internal/attribution"
 	"github.com/ishaanbatra/styx/internal/budget"
 	"github.com/ishaanbatra/styx/internal/channel"
@@ -1542,5 +1543,125 @@ func TestCheckAgentLimitArgs(t *testing.T) {
 	}
 	if err := checkAgentLimitArgs(dispatchArgs{CLI: "agy", TimeoutMinutes: 30}); err != nil {
 		t.Errorf("agy with timeout_minutes is fine (its only limit), got %v", err)
+	}
+}
+
+// TestCollectSplitsQueuedFromRunDuration: a background dispatch that waited
+// in the queue must not report the wait as execution time — duration_s is
+// run-only and queued_s carries the wait, or the conductor misreads a fast
+// task behind a slow blocker as a slow task.
+func TestCollectSplitsQueuedFromRunDuration(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("FAKEAGENT_TEXT", "ok")
+	t.Setenv("FAKEAGENT_SLEEP", "1") // both tasks run ~1s; B also queues ~1s behind A
+
+	fakeSrc, err := filepath.Abs("../../testdata/fakeagent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	binDir := t.TempDir()
+	copyExecutable(t, fakeSrc, filepath.Join(binDir, "claude"))
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	projDir := t.TempDir()
+	if err := config.SaveProjects([]config.Project{{ID: "proj1", Name: "proj1", Path: projDir}}); err != nil {
+		t.Fatal(err)
+	}
+	bud, err := budget.New(filepath.Join(t.TempDir(), "usage.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { bud.Close() })
+
+	d := &conductorDeps{
+		a: &app{
+			routing:  config.Routing{Tiers: map[string]string{}},
+			tracker:  bud,
+			channels: map[string]channel.Channel{},
+		},
+		gate:     shipgate.New(shipgate.ModeOff),
+		emb:      replEmbedder{},
+		managers: map[string]*managed{},
+		reg:      newTaskRegistry(context.Background(), 4, nil),
+	}
+
+	resA, err := callTool(t, d, "dispatch", map[string]any{
+		"project": "proj1", "cli": "claude", "message": "slow", "risk": "edit", "background": true,
+	})
+	if err != nil {
+		t.Fatalf("dispatch A: %v", err)
+	}
+	resB, err := callTool(t, d, "dispatch", map[string]any{
+		"project": "proj1", "cli": "claude", "message": "queued", "risk": "edit", "background": true,
+	})
+	if err != nil {
+		t.Fatalf("dispatch B: %v", err)
+	}
+	idB, _ := resB["task_id"].(string)
+	if idB == "" {
+		t.Fatalf("no task id for B: %v", resB)
+	}
+	_ = resA
+
+	deadline := time.Now().Add(8 * time.Second) // B needs ~2s: 1s queued + 1s running
+	for time.Now().Before(deadline) && state(d.reg, idB) != taskDone {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := state(d.reg, idB); got != taskDone {
+		t.Fatalf("task B state = %q, want done", got)
+	}
+	tk, _ := d.reg.Get(idB)
+	out := collectOne(d.reg, tk)
+	queued, _ := out["queued_s"].(float64)
+	dur, _ := out["duration_s"].(float64)
+	if queued < 0.5 {
+		t.Errorf("queued_s = %v, want >= 0.5 (B waited ~1s behind A)", out["queued_s"])
+	}
+	if dur >= 1.7 {
+		t.Errorf("duration_s = %v, want run-only (~1s), not queue+run (~2s)", dur)
+	}
+	if dur <= 0 {
+		t.Errorf("duration_s = %v, want > 0", dur)
+	}
+}
+
+// TestFinishDispatchBackfillsSensedModel: a dispatch that named no model
+// reports the model the host actually used (sensed from its session record)
+// instead of "" — in the result map and the outcome row alike.
+func TestFinishDispatchBackfillsSensedModel(t *testing.T) {
+	tr, err := budget.New(filepath.Join(t.TempDir(), "usage.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+	d := &conductorDeps{a: &app{tracker: tr}}
+	meta := dispatchMeta{ProjectID: "p1", Thread: "codex", CLI: "codex",
+		Model: "", Risk: "edit", Start: time.Now()}
+	res, err := d.finishDispatch(context.Background(), meta,
+		agent.TurnResult{Text: "ok", Model: "gpt-5.6-sol"}, nil)
+	if err != nil {
+		t.Fatalf("finishDispatch: %v", err)
+	}
+	if res["model"] != "gpt-5.6-sol" {
+		t.Errorf("model = %v, want the sensed model backfilled", res["model"])
+	}
+	outs, err := tr.OutcomesSince(context.Background(), time.Now().Add(-time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(outs) != 1 || outs[0].Model != "gpt-5.6-sol" {
+		t.Errorf("outcome row model = %+v, want gpt-5.6-sol", outs)
+	}
+
+	// An explicitly requested model is never overridden by the sensor.
+	res2, err := d.finishDispatch(context.Background(),
+		dispatchMeta{CLI: "codex", Model: "gpt-5", Risk: "edit", Start: time.Now()},
+		agent.TurnResult{Text: "ok", Model: "gpt-5.6-sol"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res2["model"] != "gpt-5" {
+		t.Errorf("model = %v, want the requested model kept", res2["model"])
 	}
 }

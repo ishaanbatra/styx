@@ -403,9 +403,16 @@ type dispatchMeta struct {
 // recorded inside Manager.Dispatch) and shapes the dispatch result map.
 func (d *conductorDeps) finishDispatch(ctx context.Context, meta dispatchMeta, res agent.TurnResult, dispatchErr error) (map[string]any, error) {
 	durS := math.Round(time.Since(meta.Start).Seconds()*10) / 10
+	model := meta.Model
+	if model == "" {
+		// The dispatch named no model; the host's own session record says
+		// which one it actually used (sensed by the Manager) — report that
+		// instead of "".
+		model = res.Model
+	}
 	if rerr := d.a.tracker.RecordOutcome(ctx, budget.Outcome{
 		Project: meta.ProjectID, Thread: meta.Thread, TaskID: meta.TaskID,
-		CLI: meta.CLI, Model: meta.Model, Signals: meta.Signals, Risk: meta.Risk,
+		CLI: meta.CLI, Model: model, Signals: meta.Signals, Risk: meta.Risk,
 		DurationS: durS, TokensIn: res.InputTokens, TokensOut: res.OutputTokens,
 		ErrorKind: outcomeErrKind(dispatchErr), Background: meta.Background,
 	}); rerr != nil {
@@ -417,7 +424,7 @@ func (d *conductorDeps) finishDispatch(ctx context.Context, meta dispatchMeta, r
 	return map[string]any{
 		"thread": meta.Thread, "cli": meta.CLI, "text": res.Text,
 		"tokens_in": res.InputTokens, "tokens_out": res.OutputTokens,
-		"model": meta.Model, "duration_s": durS,
+		"model": model, "duration_s": durS,
 	}, nil
 }
 
@@ -471,6 +478,7 @@ func (d *conductorDeps) managerForProject(p project.Project) (*managed, error) {
 		DistillModel: d.a.routing.Tiers["haiku"],
 		Limits:       agentLimits(d.a.routing),
 		FirstEvent:   agent.DefaultFirstEventTimeout,
+		HostInfo:     agent.HostSessionFor,
 		Logf:         logStatus,
 		Board:        d.board,
 	}}
@@ -480,20 +488,24 @@ func (d *conductorDeps) managerForProject(p project.Project) (*managed, error) {
 
 // collectOne shapes one task's collect payload. Finished tasks (done, error,
 // timeout, orphaned) are claimed by being collected; live tasks report
-// status only.
+// status only. Every payload carries queued_s (registry wait before the run
+// started) so queue time is never mistaken for execution time — duration_s
+// in results is run-only.
 func collectOne(reg *taskRegistry, tk bgTask) map[string]any {
 	switch tk.State {
 	case taskQueued, taskRunning:
 		out := map[string]any{
 			"task_id": tk.ID, "status": tk.State,
 			"elapsed_s": math.Round(time.Since(tk.Created).Seconds()*10) / 10,
+			"queued_s":  queuedSeconds(tk),
 		}
 		if tk.QueuedBehind != "" {
 			out["queued_behind"] = tk.QueuedBehind
 		}
 		return out
 	case taskDone:
-		out := map[string]any{"task_id": tk.ID, "status": taskDone}
+		out := map[string]any{"task_id": tk.ID, "status": taskDone,
+			"queued_s": queuedSeconds(tk)}
 		for k, v := range tk.Result {
 			out[k] = v
 		}
@@ -504,6 +516,7 @@ func collectOne(reg *taskRegistry, tk bgTask) map[string]any {
 		out := map[string]any{
 			"task_id": tk.ID, "status": tk.State, "error": tk.Err,
 			"thread": tk.Spec.Thread, "cli": tk.Spec.CLI,
+			"queued_s": queuedSeconds(tk),
 		}
 		if tk.State == taskTimeout {
 			out["timeout_phase"] = tk.TimeoutPhase
@@ -511,6 +524,19 @@ func collectOne(reg *taskRegistry, tk bgTask) map[string]any {
 		}
 		return out
 	}
+}
+
+// queuedSeconds is the registry wait before a task's run started, rounded to
+// 0.1s: Started−Created once running, time-since-Created while still queued.
+func queuedSeconds(tk bgTask) float64 {
+	wait := time.Since(tk.Created)
+	if !tk.Started.IsZero() {
+		wait = tk.Started.Sub(tk.Created)
+	}
+	if wait < 0 {
+		wait = 0
+	}
+	return math.Round(wait.Seconds()*10) / 10
 }
 
 // timeoutNote tells the conductor what a timeout kill actually left behind,
@@ -626,7 +652,9 @@ func conductorToolsWithHeartbeatInterval(d *conductorDeps, heartbeatInterval tim
 				"By default this WAITS: live progress streams while the agent works and the result returns inline — " +
 				"use it for anything the user is waiting on. background:true detaches instead (returns a task_id; " +
 				"collect fetches the result) — only when the user explicitly wants to keep working meanwhile. " +
-				"For several agents at once use dispatch_parallel. risk: read|edit|ship. ship requires the confirm_token handshake.",
+				"For several agents at once use dispatch_parallel. risk: read|edit|ship. ship requires the confirm_token handshake. " +
+				"Note: codex edit dispatches run sandboxed with NO network — the agent cannot git push; publish via a " +
+				"ship-risk dispatch instead. Linked-worktree projects get their main repo auto-granted (--add-dir).",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -762,6 +790,7 @@ func conductorToolsWithHeartbeatInterval(d *conductorDeps, heartbeatInterval tim
 						bmeta := meta
 						bmeta.Background = true
 						bmeta.TaskID = id
+						bmeta.Start = time.Now() // run start: queue wait is not execution time
 						d.mirrorNow()
 						res, derr := m.mgr.Dispatch(bctx, spec, nil)
 						d.mirrorNow()
@@ -785,6 +814,7 @@ func conductorToolsWithHeartbeatInterval(d *conductorDeps, heartbeatInterval tim
 				runFn := func(bctx context.Context, id string) (map[string]any, error) {
 					ameta := meta
 					ameta.TaskID = id
+					ameta.Start = time.Now() // run start: queue wait is not execution time
 					d.mirrorNow()
 					res, derr := m.mgr.Dispatch(bctx, spec, nil)
 					d.mirrorNow()
@@ -1239,6 +1269,7 @@ func conductorToolsWithHeartbeatInterval(d *conductorDeps, heartbeatInterval tim
 					runFn := func(bctx context.Context, id string) (map[string]any, error) {
 						ameta := meta
 						ameta.TaskID = id
+						ameta.Start = time.Now() // run start: queue wait is not execution time
 						d.mirrorNow()
 						res, derr := mgr.Dispatch(bctx, spec, nil)
 						d.mirrorNow()
