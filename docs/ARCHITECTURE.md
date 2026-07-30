@@ -5,7 +5,7 @@ owns:
   - "testdata/**"
   - "eval/**"
   - "e2e/**"
-last_verified: 2026-07-30 # host-session sensing (model backfill, real context), queued_s/run split, codex worktree sandbox pre-flight
+last_verified: 2026-07-30 # detached background dispatches: turns survive styx mcp restarts, live re-adoption, persisted results
 ---
 
 # Styx Architecture
@@ -974,6 +974,30 @@ replace styx's drift-prone per-turn token sums. `StatusLines` and
 `maybeDistill` prefer the sensed window over the adapter's guess — the fix
 for `thread_status` context percentages that once read >2000%.
 
+**Detached turns (`internal/agent/detached.go`,
+`detach_unix.go`/`detach_windows.go`).** The survival half of background
+dispatch. `DetachedRunner` execs the CLI with stdout/stderr redirected to
+files, in its own session/process group (`Setsid`; Windows: new process
+group — children don't die with their parent there), deliberately NOT tied
+to any context: the work outlives whichever styx spawned it. Observation is
+separable from execution — `Send` tails the output file through the same
+event parser, board recording, and watchdog policy as the attached Runner
+(line-level liveness, spawn tripwire, result-disarm with a grace-bounded
+drain, wall-clock backstop measured from spawn or `AdoptStarted`), kills via
+direct group signals by pid alone (`killDetachedGroup`: TERM, grace, group
+KILL sweep; a reaper goroutine prevents zombies while the spawner lives),
+and treats its context's cancellation as **stop watching, never kill**:
+`ErrWatchDetached` means the turn keeps running and stays adoptable.
+`DispatchSpec.Detach *DetachedIO{OutputPath, ErrPath, OnStart(pid),
+AdoptPID, AdoptStarted}` routes `Manager.Dispatch` through it with the full
+lifecycle intact (seeding, evidence-gated retry — suppressed in adopt mode —
+host sensing, budget, board); `AdoptPID > 0` switches to watch-only adoption
+of a prior lifetime's turn, where the file replays the stream so far
+(recovering the session id, or the entire result of a turn that finished
+while nobody watched) before the tail goes live. The subprocess-bounding
+rule holds through supervision: whichever server is watching enforces the
+limits, re-armed on adoption from the persisted start time.
+
 **Codex sandbox pre-flight (`internal/agent/worktree.go`).** Codex's
 workspace-write sandbox scopes writes to the working directory, but a linked
 git worktree's real git dir lives in the MAIN repo's `.git/worktrees/<name>`
@@ -1804,12 +1828,15 @@ the protocol, status stays on stderr. `cmd/styx/mcp.go` adapts tool args onto
 context.WithCancel(context.Background())` and `defer cancel()` before doing
 anything else, then builds `d := newConductorDeps(a, ctx)` — this is the same
 `ctx` `srv.Serve(ctx, os.Stdin, os.Stdout)` runs on. `Serve` blocks until the
-host closes stdin (EOF); the deferred `cancel()` then fires, which is what
-tears down every background dispatch goroutine spawned off `d.reg` (see
-"Background task registry" below) — there is no separate supervisor process,
-matching the project's "no daemons" rule. Background work's context is
-therefore always this one root, never a per-call context from the tool
-invocation that spawned it.
+host closes stdin (EOF); the deferred `cancel()` then fires, which tears down
+every background WATCH goroutine spawned off `d.reg` (see "Background task
+registry" below) — the detached agent subprocesses themselves survive
+(`agent.DetachedRunner`; a cancelled watch returns `ErrWatchDetached` and the
+task file stays `running` with the pid for the next lifetime to adopt).
+There is no separate supervisor process — supervision is whichever `styx mcp`
+is currently alive, matching the project's "no daemons" rule. Background
+work's context is therefore always this one root, never a per-call context
+from the tool invocation that spawned it.
 
 **Startup task-state wiring.** Right after constructing `d`, `cmdMCP` resolves
 `paths.TasksDir()`, `paths.EnsureDir`s it, and — narrating any failure via
@@ -2382,11 +2409,14 @@ results to the caller.
 - **Root-context lifetime (no daemons)** — every task's `run` goroutine
   (`go r.execute(t)`, spawned from `startEligibleLocked`) is invoked with
   `r.rootCtx`, the context passed into `newTaskRegistry` at server startup —
-  never a per-call context from the tool invocation that spawned it. This
-  means background tasks survive the `dispatch` tool call returning (the
-  whole point of async dispatch) but are canceled the instant the `styx mcp`
-  process's root context ends; there is no separate daemon or supervisor
-  process, matching the project's "no daemons" rule.
+  never a per-call context from the tool invocation that spawned it. Tasks
+  therefore survive the `dispatch` tool call returning (the whole point of
+  async dispatch). When the root context ends, only the WATCH dies: the run
+  fn's `Manager.Dispatch` returns `agent.ErrWatchDetached`, `execute`
+  recognizes it and leaves the task `running` on disk instead of failing it
+  — the detached subprocess keeps working, adoptable by the next lifetime.
+  There is no separate daemon or supervisor process; supervision belongs to
+  whichever `styx mcp` currently runs, matching the "no daemons" rule.
 - **Claim semantics** — a finished task (done/error/timeout/orphaned) stays
   unclaimed until `Claim(id)` sets `Claimed = true`; `doneStatusLine` lists
   only unclaimed terminal tasks as a distinct `DONE: ... — call collect`
@@ -2408,36 +2438,43 @@ results to the caller.
   `doneStatusLine` are all safe to call on a nil `*taskRegistry`
   (zero-value+false / no-op / nil slice / `""` respectively), so callers
   don't need a separate "is async enabled" check.
-- **State-file mirror (crash honesty, never resumption)** —
+- **State-file mirror (crash honesty AND resumption)** —
   `persistLocked` mirrors task state to `r.dir` via `writeTaskFile` on every
   `Spawn`/completion/`Claim` when `r.dir != ""` (`""` in most unit tests, so
-  persistence is skipped there). `writeTaskFile` writes
-  `<dir>/<run-id>.json` atomically (tmp + rename under `os.Rename`) and is
-  best-effort: a marshal/write/rename failure is narrated via `logStatus`
-  and never fails the task — the in-memory task is always authoritative
-  during a live process. Results themselves are never persisted to disk,
-  only status metadata; a finished-but-uncollected task surviving a crash is
-  a reported loss, not something to resume.
-- **Startup orphan adoption** — `adoptOrphanedTaskFiles(dir, maxClaimedAge)`
-  scans `dir` once at `styx mcp` startup (wired in Task 7's `cmdMCP`, using
-  `paths.TasksDir()`). An UNCLAIMED file whose state is
-  `queued`/`running`/`done`/`error`/already-`orphaned` is a loss: the
-  process that owned it is gone and its result — if any — lived only in
-  that process's memory. Each such file is flipped to `taskOrphaned` on disk
-  (best-effort tmp+rename, narrated via `logStatus` on failure — the orphan
-  is still returned in-memory even if the on-disk flip can't be persisted,
-  so the next scan simply retries the flip) and returned to the caller.
-  **`timeout` files are the exception**: their collect payload (state,
-  error, `timeout_phase`) is fully on disk — no in-memory result was lost —
-  so they survive the restart as-is, keeping the ⏱ status and the resume
-  guidance intact exactly in the restart case where resume matters most.
-  `(*taskRegistry).adoptOrphans(files)` inserts the returned files into a
-  fresh registry as `o1`, `o2`, … entries (each keeping its file's state and
-  phase) so `collect` (Task 8) and the
-  status-line piggyback report them; an orphan's `Err` explains the loss
-  (`"lost when styx mcp exited (state was ...); no result — re-dispatch if
-  still needed"`) so the caller knows to re-run the work, never that it will
-  silently resume. An unclaimed orphan file keeps resurfacing on every scan
+  persistence is skipped there; a nil `detachIO` then also keeps those
+  dispatches attached). `writeTaskFile` writes `<dir>/<run-id>.json`
+  atomically (tmp + rename under `os.Rename`) and is best-effort: a
+  marshal/write/rename failure is narrated via `logStatus` and never fails
+  the task — the in-memory task is always authoritative during a live
+  process. The file carries the task's full collect payload — the result
+  map for done tasks, the error string, timeout phase/evidence — plus the
+  detached adoption seed (`pid`, `output`, `stderr` stream files under the
+  same dir, `signals` for the adopted completion's outcome row), so a
+  finished-but-uncollected task now SURVIVES a crash and a running one is
+  re-adoptable; only work that never produced anything is a reported loss.
+- **Startup adoption** — `adoptOrphanedTaskFiles(dir, maxClaimedAge)` scans
+  `dir` once at `styx mcp` startup (wired in Task 7's `cmdMCP`, using
+  `paths.TasksDir()`). Fully-reconstructible unclaimed files survive the
+  restart AS THEMSELVES: `timeout` (state/error/phase persisted), `error`
+  (the error string is the payload), `done` with a persisted result, and —
+  the live case — `running` with a pid, which `cmdMCP` hands to
+  `(*conductorDeps).adoptRunningTask`: `(*taskRegistry).adoptRunning`
+  inserts it as a RUNNING `o<n>` entry (bypassing queueing and the cap —
+  the subprocess already holds its resources) and starts an adopt-watch run
+  fn that drives `Manager.Dispatch` in adopt mode over the persisted
+  pid/output/stderr, re-arming turn limits from the persisted start time
+  and finishing through the normal `finishDispatch` bookkeeping (outcome
+  row with the persisted `signals`). A dead pid resolves immediately — to
+  the recovered result when the output file holds one, or a
+  died-without-result error. Only genuinely lost states — `queued` (never
+  started), `running` without a pid (pre-detach files), `done` without a
+  persisted result — flip to `taskOrphaned` on disk (best-effort
+  tmp+rename, narrated via `logStatus` on failure; the orphan is still
+  returned in-memory so the next scan retries the flip), with `Err`
+  explaining the loss so the caller knows to re-run the work.
+  `(*taskRegistry).adoptOrphans(files)` inserts the passive files as
+  `o<n>` entries (numbering shared with `adoptRunning`); `cmdMCP` narrates
+  the split — re-adopted live / finished preserved / lost. An unclaimed orphan file keeps resurfacing on every scan
   until something calls `Claim` on it; claiming re-persists the file so it
   stops. Claimed files whose `Finished` timestamp is older than
   `maxClaimedAge` (7 days, wired in Task 7) are pruned (`os.Remove`) during

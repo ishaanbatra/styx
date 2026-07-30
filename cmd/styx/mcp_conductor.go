@@ -486,6 +486,33 @@ func (d *conductorDeps) managerForProject(p project.Project) (*managed, error) {
 	return m, nil
 }
 
+// adoptRunningTask re-attaches one prior-lifetime detached dispatch: the
+// manager watches its pid + output file to a terminal state through the
+// normal dispatch lifecycle (board, budget outcome row, thread bookkeeping,
+// turn limits re-armed from the persisted start time). A dead pid resolves
+// immediately — to the recovered result when the output file holds one, or
+// to a died-without-result error.
+func (d *conductorDeps) adoptRunningTask(tf taskFile) {
+	run := func(bctx context.Context, id string) (map[string]any, error) {
+		m, err := d.managerFor(tf.Project)
+		if err != nil {
+			return nil, fmt.Errorf("adopt %s: resolve project: %w", tf.RunID, err)
+		}
+		meta := dispatchMeta{ProjectID: tf.ProjectID, Thread: tf.Thread, CLI: tf.CLI,
+			Model: tf.Model, Risk: tf.Risk, Signals: tf.Signals,
+			TaskID: id, Background: true, Start: time.Now()}
+		spec := agent.DispatchSpec{Thread: tf.Thread, CLI: tf.CLI, Model: tf.Model,
+			ReadOnly: tf.Risk == "read",
+			Detach: &agent.DetachedIO{OutputPath: tf.Output, ErrPath: tf.Stderr,
+				AdoptPID: tf.PID, AdoptStarted: tf.Started}}
+		d.mirrorNow()
+		res, derr := m.mgr.Dispatch(bctx, spec, nil)
+		d.mirrorNow()
+		return d.finishDispatch(bctx, meta, res, derr)
+	}
+	d.reg.adoptRunning(tf, run)
+}
+
 // collectOne shapes one task's collect payload. Finished tasks (done, error,
 // timeout, orphaned) are claimed by being collected; live tasks report
 // status only. Every payload carries queued_s (registry wait before the run
@@ -791,14 +818,16 @@ func conductorToolsWithHeartbeatInterval(d *conductorDeps, heartbeatInterval tim
 						bmeta.Background = true
 						bmeta.TaskID = id
 						bmeta.Start = time.Now() // run start: queue wait is not execution time
+						dspec := spec
+						dspec.Detach = d.reg.detachIO(id) // survives this server; nil (attached) in tests
 						d.mirrorNow()
-						res, derr := m.mgr.Dispatch(bctx, spec, nil)
+						res, derr := m.mgr.Dispatch(bctx, dspec, nil)
 						d.mirrorNow()
 						return d.finishDispatch(bctx, bmeta, res, derr)
 					}
 					id, state := d.reg.Spawn(taskSpec{
 						Project: in.Project, ProjectID: m.mgr.ProjectID, Thread: thread,
-						CLI: in.CLI, Model: model, Risk: in.Risk,
+						CLI: in.CLI, Model: model, Risk: in.Risk, Signals: meta.Signals,
 					}, runFn)
 					return map[string]any{"task_id": id, "thread": thread, "cli": in.CLI, "status": state}, nil
 				}
@@ -815,14 +844,16 @@ func conductorToolsWithHeartbeatInterval(d *conductorDeps, heartbeatInterval tim
 					ameta := meta
 					ameta.TaskID = id
 					ameta.Start = time.Now() // run start: queue wait is not execution time
+					dspec := spec
+					dspec.Detach = d.reg.detachIO(id) // survives this server; nil (attached) in tests
 					d.mirrorNow()
-					res, derr := m.mgr.Dispatch(bctx, spec, nil)
+					res, derr := m.mgr.Dispatch(bctx, dspec, nil)
 					d.mirrorNow()
 					return d.finishDispatch(bctx, ameta, res, derr)
 				}
 				id, _ := d.reg.Spawn(taskSpec{
 					Project: in.Project, ProjectID: m.mgr.ProjectID, Thread: thread,
-					CLI: in.CLI, Model: model, Risk: in.Risk,
+					CLI: in.CLI, Model: model, Risk: in.Risk, Signals: meta.Signals,
 				}, runFn)
 				notify, _ := mcpserver.ProgressFn(ctx)
 				out := d.awaitTasks(ctx, []string{id}, notify)
@@ -1270,14 +1301,16 @@ func conductorToolsWithHeartbeatInterval(d *conductorDeps, heartbeatInterval tim
 						ameta := meta
 						ameta.TaskID = id
 						ameta.Start = time.Now() // run start: queue wait is not execution time
+						dspec := spec
+						dspec.Detach = d.reg.detachIO(id) // survives this server; nil (attached) in tests
 						d.mirrorNow()
-						res, derr := mgr.Dispatch(bctx, spec, nil)
+						res, derr := mgr.Dispatch(bctx, dspec, nil)
 						d.mirrorNow()
 						return d.finishDispatch(bctx, ameta, res, derr)
 					}
 					id, _ := d.reg.Spawn(taskSpec{
 						Project: tin.Project, ProjectID: m.mgr.ProjectID, Thread: thread,
-						CLI: tin.CLI, Model: model, Risk: tin.Risk,
+						CLI: tin.CLI, Model: model, Risk: tin.Risk, Signals: meta.Signals,
 					}, runFn)
 					ids = append(ids, id)
 					idIndex[id] = i

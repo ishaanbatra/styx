@@ -1665,3 +1665,111 @@ func TestFinishDispatchBackfillsSensedModel(t *testing.T) {
 		t.Errorf("model = %v, want the requested model kept", res2["model"])
 	}
 }
+
+// TestDetachedTaskSurvivesServerRestart: the end-to-end survival property.
+// A background dispatch runs detached; the server's root context dies
+// mid-run (styx mcp exiting); the task file keeps state=running with the
+// pid; a second server lifetime scans the same dir, re-adopts the live
+// turn, watches it to completion, and collect returns the result.
+func TestDetachedTaskSurvivesServerRestart(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("FAKEAGENT_TEXT", "restart survivor")
+	t.Setenv("FAKEAGENT_SESSION", "sess-restart")
+	t.Setenv("FAKEAGENT_SLEEP", "2") // outlives server lifetime 1
+
+	fakeSrc, err := filepath.Abs("../../testdata/fakeagent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	binDir := t.TempDir()
+	copyExecutable(t, fakeSrc, filepath.Join(binDir, "claude"))
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	projDir := t.TempDir()
+	if err := config.SaveProjects([]config.Project{{ID: "proj1", Name: "proj1", Path: projDir}}); err != nil {
+		t.Fatal(err)
+	}
+	tasksDir := t.TempDir()
+	newDeps := func(ctx context.Context) *conductorDeps {
+		bud, err := budget.New(filepath.Join(t.TempDir(), "usage.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { bud.Close() })
+		d := &conductorDeps{
+			a: &app{
+				routing:  config.Routing{Tiers: map[string]string{}},
+				tracker:  bud,
+				channels: map[string]channel.Channel{},
+			},
+			gate:     shipgate.New(shipgate.ModeOff),
+			emb:      replEmbedder{},
+			managers: map[string]*managed{},
+			reg:      newTaskRegistry(ctx, 4, nil),
+		}
+		d.reg.dir = tasksDir
+		return d
+	}
+
+	// Server lifetime 1: dispatch, wait for the pid to persist, die.
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	d1 := newDeps(ctx1)
+	res, err := callTool(t, d1, "dispatch", map[string]any{
+		"project": "proj1", "cli": "claude", "message": "long work", "risk": "edit", "background": true,
+	})
+	if err != nil {
+		t.Fatalf("dispatch: %v", err)
+	}
+	id1, _ := res["task_id"].(string)
+	taskPath := ""
+	waitFor(t, "pid persisted", func() bool {
+		files, _ := filepath.Glob(filepath.Join(tasksDir, "*.json"))
+		for _, f := range files {
+			var tf taskFile
+			b, _ := os.ReadFile(f)
+			if json.Unmarshal(b, &tf) == nil && tf.ID == id1 && tf.PID > 0 {
+				taskPath = f
+				return true
+			}
+		}
+		return false
+	})
+	cancel1() // the server dies; the watch detaches, the turn keeps running
+	waitFor(t, "state stays running on disk", func() bool {
+		var tf taskFile
+		b, _ := os.ReadFile(taskPath)
+		return json.Unmarshal(b, &tf) == nil && tf.State == taskRunning
+	})
+
+	// Server lifetime 2: scan, re-adopt, watch to completion, collect.
+	d2 := newDeps(context.Background())
+	adopted := adoptOrphanedTaskFiles(tasksDir, 7*24*time.Hour)
+	if len(adopted) != 1 {
+		t.Fatalf("want 1 adoptable file, got %d", len(adopted))
+	}
+	if adopted[0].State != taskRunning || adopted[0].PID <= 0 {
+		t.Fatalf("adopted file = %+v, want running with pid", adopted[0])
+	}
+	d2.adoptRunningTask(adopted[0])
+
+	var tk bgTask
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if got, ok := d2.reg.Get("o1"); ok && isTerminal(got.State) {
+			tk = got
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if tk.State != taskDone {
+		t.Fatalf("adopted task state = %q, want done (err: %s)", tk.State, tk.Err)
+	}
+	out := collectOne(d2.reg, tk)
+	if out["text"] != "restart survivor" {
+		t.Errorf("collect text = %v, want the detached turn's result", out["text"])
+	}
+	if out["status"] != taskDone {
+		t.Errorf("collect status = %v", out["status"])
+	}
+}

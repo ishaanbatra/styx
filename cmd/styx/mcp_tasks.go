@@ -2,15 +2,20 @@ package main
 
 // Background task registry for conductor dispatches (B1, spec
 // docs/superpowers/specs/2026-07-07-styx-async-dispatch-design.md).
-// In-memory, mutex-guarded; goroutines derive from the MCP server's root
-// context so background work lives and dies with the `styx mcp` process —
-// no daemons. State files under ~/.config/styx/state/tasks/ mirror each
-// task for crash honesty (orphan reporting), never for resumption.
+// In-memory, mutex-guarded; WATCH goroutines derive from the MCP server's
+// root context and die with it, but the agent subprocesses themselves run
+// detached (agent.DetachedRunner) and survive it — no daemons, just
+// orphan-adoptable children. State files under ~/.config/styx/state/tasks/
+// carry each task's full collect payload plus the detached adoption seed
+// (pid, output file), so a restarted server re-adopts live turns and
+// recovers finished ones; only work that never produced anything is
+// reported lost.
 
 import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -47,6 +52,7 @@ type taskSpec struct {
 	CLI       string
 	Model     string
 	Risk      string // read | edit (ship is rejected at spawn)
+	Signals   string // routing signals of the message; persisted so an adopted completion's outcome row keeps them
 }
 
 // bgTask is one background dispatch. Fields are guarded by the registry
@@ -64,6 +70,9 @@ type bgTask struct {
 	Err              string
 	TimeoutPhase     string // spawn|stall|deadline when State is timeout; keys the collect note
 	TimeoutSawOutput bool   // output was seen before the kill completed (spawn evidence)
+	PID              int    // detached subprocess pid; the adoption seed after a restart
+	Output           string // detached stdout stream file
+	Stderr           string // detached stderr file
 	Claimed          bool
 
 	run func(context.Context, string) (map[string]any, error)
@@ -84,11 +93,12 @@ type taskRegistry struct {
 	memoryStalled bool // true after this Critical-pressure episode was narrated
 }
 
-// newTaskRegistry builds a registry. Goroutines derive from rootCtx — the
-// server's root context, NOT any tool call's — so tasks survive the spawning
-// call returning and die when the server dies. board (nil ok) is the shared
-// conductor liveness board the piggyback status line reads each task's last
-// action from.
+// newTaskRegistry builds a registry. Run goroutines derive from rootCtx —
+// the server's root context, NOT any tool call's — so tasks survive the
+// spawning call returning; when the server dies only the WATCHES die
+// (ErrWatchDetached), the detached subprocesses keep running. board (nil ok)
+// is the shared conductor liveness board the piggyback status line reads
+// each task's last action from.
 func newTaskRegistry(rootCtx context.Context, limit int, board *activity.Board, levels ...func() memguard.Level) *taskRegistry {
 	if limit <= 0 {
 		limit = 4
@@ -208,6 +218,14 @@ func (r *taskRegistry) execute(t *bgTask) {
 	res, err := t.run(r.rootCtx, t.ID)
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if errors.Is(err, agent.ErrWatchDetached) {
+		// The WATCH died (server shutting down), not the turn: the detached
+		// subprocess keeps running. Leave the task running on disk — its pid
+		// and output file are the next lifetime's adoption seed.
+		logStatus("task %s watch detached — the turn keeps running; a restarted styx mcp re-adopts it", t.ID)
+		r.persistLocked(t)
+		return
+	}
 	t.Finished = time.Now()
 	if err != nil {
 		t.State = taskError
@@ -377,22 +395,27 @@ func (r *taskRegistry) persistLocked(t *bgTask) {
 // — orphan reporting after a dead server — never for resumption: results are
 // in-memory only, so an uncollected finish is a reported loss.
 type taskFile struct {
-	RunID            string    `json:"run_id"`
-	ID               string    `json:"id"`
-	State            string    `json:"state"`
-	Project          string    `json:"project"`
-	ProjectID        string    `json:"project_id"`
-	Thread           string    `json:"thread"`
-	CLI              string    `json:"cli"`
-	Model            string    `json:"model"`
-	Risk             string    `json:"risk"`
-	Created          time.Time `json:"created"`
-	Started          time.Time `json:"started,omitempty"`
-	Finished         time.Time `json:"finished,omitempty"`
-	Err              string    `json:"error,omitempty"`
-	TimeoutPhase     string    `json:"timeout_phase,omitempty"`
-	TimeoutSawOutput bool      `json:"timeout_saw_output,omitempty"`
-	Claimed          bool      `json:"claimed"`
+	RunID            string         `json:"run_id"`
+	ID               string         `json:"id"`
+	State            string         `json:"state"`
+	Project          string         `json:"project"`
+	ProjectID        string         `json:"project_id"`
+	Thread           string         `json:"thread"`
+	CLI              string         `json:"cli"`
+	Model            string         `json:"model"`
+	Risk             string         `json:"risk"`
+	Created          time.Time      `json:"created"`
+	Started          time.Time      `json:"started,omitempty"`
+	Finished         time.Time      `json:"finished,omitempty"`
+	Err              string         `json:"error,omitempty"`
+	TimeoutPhase     string         `json:"timeout_phase,omitempty"`
+	TimeoutSawOutput bool           `json:"timeout_saw_output,omitempty"`
+	PID              int            `json:"pid,omitempty"`
+	Output           string         `json:"output,omitempty"`
+	Stderr           string         `json:"stderr,omitempty"`
+	Signals          string         `json:"signals,omitempty"`
+	Result           map[string]any `json:"result,omitempty"`
+	Claimed          bool           `json:"claimed"`
 }
 
 // writeTaskFile mirrors one task to <dir>/<run-id>.json (atomic tmp+rename).
@@ -401,9 +424,10 @@ func writeTaskFile(dir string, t *bgTask) {
 	tf := taskFile{
 		RunID: t.RunID, ID: t.ID, State: t.State,
 		Project: t.Spec.Project, ProjectID: t.Spec.ProjectID, Thread: t.Spec.Thread,
-		CLI: t.Spec.CLI, Model: t.Spec.Model, Risk: t.Spec.Risk,
+		CLI: t.Spec.CLI, Model: t.Spec.Model, Risk: t.Spec.Risk, Signals: t.Spec.Signals,
 		Created: t.Created, Started: t.Started, Finished: t.Finished,
 		Err: t.Err, TimeoutPhase: t.TimeoutPhase, TimeoutSawOutput: t.TimeoutSawOutput,
+		PID: t.PID, Output: t.Output, Stderr: t.Stderr, Result: t.Result,
 		Claimed: t.Claimed,
 	}
 	b, err := json.MarshalIndent(tf, "", "  ")
@@ -469,11 +493,15 @@ func adoptOrphanedTaskFiles(dir string, maxClaimedAge time.Duration) []taskFile 
 			}
 			continue
 		}
-		if tf.State == taskTimeout {
-			// A timeout task carries everything collect needs on disk (state,
-			// error, phase) — no in-memory result was lost, so it survives the
-			// restart as-is instead of degrading to orphaned; the ⏱ status and
-			// resume guidance stay intact.
+		// Fully-reconstructible tasks survive the restart as themselves:
+		// their entire collect payload — or, for running detached tasks, the
+		// adoption seed (pid + output file) — is on disk. Only genuinely
+		// lost states flip to orphaned below.
+		switch {
+		case tf.State == taskTimeout, // state, error, phase all persisted
+			tf.State == taskError,                    // the error string IS the payload
+			tf.State == taskDone && tf.Result != nil, // detached results persist
+			tf.State == taskRunning && tf.PID > 0:    // live (or recoverable) detached turn
 			orphans = append(orphans, tf)
 			continue
 		}
@@ -505,18 +533,76 @@ func adoptOrphanedTaskFiles(dir string, maxClaimedAge time.Duration) []taskFile 
 func (r *taskRegistry) adoptOrphans(files []taskFile) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for i, tf := range files {
-		id := fmt.Sprintf("o%d", i+1)
+	for _, tf := range files {
+		id := fmt.Sprintf("o%d", len(r.order)+1) // shared numbering with adoptRunning
 		t := &bgTask{
 			ID: id, RunID: tf.RunID,
 			Spec: taskSpec{Project: tf.Project, ProjectID: tf.ProjectID, Thread: tf.Thread,
-				CLI: tf.CLI, Model: tf.Model, Risk: tf.Risk},
+				CLI: tf.CLI, Model: tf.Model, Risk: tf.Risk, Signals: tf.Signals},
 			State: tf.State, Created: tf.Created, Started: tf.Started,
-			Finished: tf.Finished, Err: tf.Err,
+			Finished: tf.Finished, Err: tf.Err, Result: tf.Result,
 			TimeoutPhase: tf.TimeoutPhase, TimeoutSawOutput: tf.TimeoutSawOutput,
+			PID: tf.PID, Output: tf.Output, Stderr: tf.Stderr,
 		}
 		r.tasks[id] = t
 		r.order = append(r.order, id)
+	}
+}
+
+// adoptRunning inserts one prior-lifetime detached task as a RUNNING o<n>
+// entry and starts its adopt-watch run fn immediately — the subprocess is
+// already consuming its resources, so it bypasses queueing and the cap. The
+// run fn (built by the caller with the manager machinery) watches the pid +
+// output file to a terminal state; a dead pid resolves instantly to the
+// recovered result or a died-without-result error.
+func (r *taskRegistry) adoptRunning(tf taskFile, run func(context.Context, string) (map[string]any, error)) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	id := fmt.Sprintf("o%d", len(r.order)+1) // shared numbering with adoptOrphans
+	t := &bgTask{
+		ID: id, RunID: tf.RunID,
+		Spec: taskSpec{Project: tf.Project, ProjectID: tf.ProjectID, Thread: tf.Thread,
+			CLI: tf.CLI, Model: tf.Model, Risk: tf.Risk, Signals: tf.Signals},
+		State: taskRunning, Created: tf.Created, Started: tf.Started,
+		PID: tf.PID, Output: tf.Output, Stderr: tf.Stderr,
+		run: run,
+	}
+	r.tasks[id] = t
+	r.order = append(r.order, id)
+	logStatus("task %s re-adopted from a previous session (%s, thread %s, pid %d)", id, tf.CLI, tf.Thread, tf.PID)
+	go r.execute(t)
+	return id
+}
+
+// setPID persists a freshly-spawned detached subprocess's pid — the adoption
+// seed a later lifetime needs.
+func (r *taskRegistry) setPID(id string, pid int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if t, ok := r.tasks[id]; ok {
+		t.PID = pid
+		r.persistLocked(t)
+	}
+}
+
+// detachIO builds the detached-IO wiring for one task: stream files named by
+// the task's run id in the state dir, and a pid hook persisting the adoption
+// seed. Nil when persistence is disabled (unit tests) — the dispatch then
+// runs attached, exactly as before detachment existed.
+func (r *taskRegistry) detachIO(id string) *agent.DetachedIO {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	t, ok := r.tasks[id]
+	if !ok || r.dir == "" {
+		return nil
+	}
+	t.Output = filepath.Join(r.dir, t.RunID+".out.jsonl")
+	t.Stderr = filepath.Join(r.dir, t.RunID+".err.log")
+	r.persistLocked(t)
+	return &agent.DetachedIO{
+		OutputPath: t.Output,
+		ErrPath:    t.Stderr,
+		OnStart:    func(pid int) { r.setPID(id, pid) },
 	}
 }
 

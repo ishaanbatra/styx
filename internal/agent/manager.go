@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -30,6 +31,19 @@ type DispatchSpec struct {
 	ReadOnly   bool          // true for read-class work; adapters should avoid pre-granted writes
 	Timeout    time.Duration // per-dispatch wall-clock backstop override; 0 = manager default
 	Stall      time.Duration // per-dispatch stall override; >0 = limit, <0 = disable, 0 = manager default
+	Detach     *DetachedIO   // non-nil: run detached (survives this process); see DetachedRunner
+}
+
+// DetachedIO routes a dispatch through the DetachedRunner: the subprocess
+// writes its stream to OutputPath, persists its pid via OnStart, and
+// outlives whichever styx process spawned it. AdoptPID (>0) switches the
+// dispatch into watch-only adoption of a prior lifetime's turn.
+type DetachedIO struct {
+	OutputPath   string
+	ErrPath      string
+	OnStart      func(pid int)
+	AdoptPID     int
+	AdoptStarted time.Time
 }
 
 // CLILimits are one CLI's turn limits: a wall-clock backstop and, for
@@ -112,9 +126,23 @@ func (m *Manager) Dispatch(ctx context.Context, spec DispatchSpec, onEvent func(
 		// clock still backstops it.
 		limits.Stall = 0
 	}
-	run := &Runner{Adapter: ad, Thread: th, WorkDir: m.Project.Path,
-		Timeout: limits.Timeout, StallTimeout: limits.Stall, FirstEventTimeout: m.FirstEvent,
-		OnEvent: onEvent, Board: m.Board, Label: label}
+	var run interface {
+		Send(ctx context.Context, msg, model string, extra []string, readOnly bool) (TurnResult, error)
+	}
+	adopting := false
+	if spec.Detach != nil {
+		adopting = spec.Detach.AdoptPID > 0
+		run = &DetachedRunner{Adapter: ad, Thread: th, WorkDir: m.Project.Path,
+			Timeout: limits.Timeout, StallTimeout: limits.Stall, FirstEventTimeout: m.FirstEvent,
+			OnEvent: onEvent, Board: m.Board, Label: label,
+			OutputPath: spec.Detach.OutputPath, ErrPath: spec.Detach.ErrPath,
+			OnStart:  spec.Detach.OnStart,
+			AdoptPID: spec.Detach.AdoptPID, AdoptStarted: spec.Detach.AdoptStarted}
+	} else {
+		run = &Runner{Adapter: ad, Thread: th, WorkDir: m.Project.Path,
+			Timeout: limits.Timeout, StallTimeout: limits.Stall, FirstEventTimeout: m.FirstEvent,
+			OnEvent: onEvent, Board: m.Board, Label: label}
+	}
 
 	extra := append(append([]string{}, spec.Extra...), addDirArgs(spec.ExtraRoots)...)
 	if spec.CLI == "codex" && !spec.ReadOnly {
@@ -141,10 +169,10 @@ func (m *Manager) Dispatch(ctx context.Context, spec DispatchSpec, onEvent func(
 			th.mu.Lock()
 			sidNow := th.SessionID
 			th.mu.Unlock()
-			if te.Phase == TimeoutSpawn && !te.SawOutput && sidNow == sidBefore {
+			if !adopting && te.Phase == TimeoutSpawn && !te.SawOutput && sidNow == sidBefore {
 				res, err = run.Send(ctx, msg, spec.Model, extra, spec.ReadOnly)
 			}
-		} else if ctx.Err() == nil {
+		} else if ctx.Err() == nil && !adopting && !errors.Is(err, ErrWatchDetached) {
 			// Caller cancellation (user interrupt, server shutdown) is not a
 			// crash: the session is intact and resumable — recovery would
 			// clear it and re-run on a dead context.
