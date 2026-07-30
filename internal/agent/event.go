@@ -28,6 +28,7 @@ type Event struct {
 	InputTokens  int // total context tokens (input + cache creation + cache reads)
 	OutputTokens int
 	IsError      bool
+	Denials      []string // EventResult only: tool calls the host denied un-prompted (headless runs deny instead of asking)
 }
 
 // claudeLine mirrors the subset of claude's stream-json protocol styx reads.
@@ -51,6 +52,10 @@ type claudeLine struct {
 		CacheReadInputTokens     int `json:"cache_read_input_tokens"`
 		OutputTokens             int `json:"output_tokens"`
 	} `json:"usage"`
+	PermissionDenials []struct {
+		ToolName  string          `json:"tool_name"`
+		ToolInput json.RawMessage `json:"tool_input"`
+	} `json:"permission_denials"`
 }
 
 // ParseClaudeEvent parses one stream-json line. ok is false for lines styx
@@ -81,6 +86,17 @@ func ParseClaudeEvent(line []byte) (Event, bool) {
 		}
 		return Event{Type: EventText, Text: text}, true
 	case "result":
+		var denials []string
+		for _, d := range l.PermissionDenials {
+			if d.ToolName == "" {
+				continue
+			}
+			label := d.ToolName
+			if target := claudeToolTarget(d.ToolInput); target != "" {
+				label += ": " + target
+			}
+			denials = append(denials, label)
+		}
 		return Event{
 			Type:         EventResult,
 			SessionID:    l.SessionID,
@@ -88,6 +104,7 @@ func ParseClaudeEvent(line []byte) (Event, bool) {
 			InputTokens:  l.Usage.InputTokens + l.Usage.CacheCreationInputTokens + l.Usage.CacheReadInputTokens,
 			OutputTokens: l.Usage.OutputTokens,
 			IsError:      l.IsError,
+			Denials:      denials,
 		}, true
 	}
 	return Event{}, false

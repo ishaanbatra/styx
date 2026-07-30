@@ -19,7 +19,8 @@ type TurnResult struct {
 	Text         string
 	InputTokens  int
 	OutputTokens int
-	Model        string // model the host actually used, when its records say ("" otherwise)
+	Model        string   // model the host actually used, when its records say ("" otherwise)
+	Denials      []string // tool calls the host denied un-prompted (headless runs deny instead of asking)
 }
 
 // errPostResultCut cancels a turn whose output is complete but whose process
@@ -146,6 +147,7 @@ func (r *Runner) Send(ctx context.Context, msg, model string, extra []string, re
 			res.Text = ev.Text
 			res.InputTokens = ev.InputTokens
 			res.OutputTokens = ev.OutputTokens
+			res.Denials = ev.Denials
 			resultErr = ev.IsError
 			if ev.SessionID != "" {
 				r.Thread.mu.Lock()

@@ -22,6 +22,9 @@
 #                          deltas, must still count as life)
 #   FAKEAGENT_LINGER       sleep N seconds after the result event, before
 #                          exiting (result-disarms-stall tests)
+#   FAKEAGENT_DENY_TOOL    emit one permission_denials entry with this tool
+#                          name on the result line (chat denial-surfacing
+#                          tests)
 #   FAKEAGENT_TRAP_TERM    "1": ignore SIGTERM (graceful-kill escalation and
 #                          late-output tests)
 #   FAKEAGENT_CHILD_PIDFILE spawn a SIGTERM-ignoring background child (sleep 60)
@@ -97,7 +100,11 @@ if [ -n "$FAKEAGENT_STALL" ]; then
   sleep "$FAKEAGENT_STALL"
 fi
 echo "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"$T\"}]}}"
-echo "{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"$T\",\"session_id\":\"$S\",\"is_error\":false,\"usage\":{\"input_tokens\":$IN,\"output_tokens\":$OUT}}"
+DENIALS=""
+if [ -n "$FAKEAGENT_DENY_TOOL" ]; then
+  DENIALS=",\"permission_denials\":[{\"tool_name\":\"$FAKEAGENT_DENY_TOOL\",\"tool_use_id\":\"tu-1\",\"tool_input\":{\"command\":\"denied-cmd\"}}]"
+fi
+echo "{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"$T\",\"session_id\":\"$S\",\"is_error\":false,\"usage\":{\"input_tokens\":$IN,\"output_tokens\":$OUT}$DENIALS}"
 if [ -n "$FAKEAGENT_LINGER" ]; then
   sleep "$FAKEAGENT_LINGER"
 fi

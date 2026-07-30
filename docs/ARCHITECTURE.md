@@ -5,7 +5,7 @@ owns:
   - "testdata/**"
   - "eval/**"
   - "e2e/**"
-last_verified: 2026-07-30 # welcome dashboard on the conductor launch (banner_info.go); per-thread dispatch model defaults + claude-only distill model
+last_verified: 2026-07-30 # internal/chat chat core (Architecture A turns over agent.Runner); Event/TurnResult.Denials; Thread.Snapshot
 ---
 
 # Styx Architecture
@@ -769,7 +769,10 @@ output, `assistant` messages whose content is a `tool_use` block surface as
 target pulled from the tool's `input` — command first line, file path, path,
 URL, or search pattern, via `claudeToolTarget`/`firstLine`), and final `result`
 events carry the answer plus real usage (normal input, cache creation input,
-and cache-read input tokens). For codex (`ParseCodexEvent`): `thread.started`
+and cache-read input tokens) and `Denials` — the result line's
+`permission_denials` entries rendered `"<tool>: <target>"` (headless runs
+deny un-preapproved tools instead of prompting; chat surfaces these, and
+`TurnResult.Denials` carries them to callers). For codex (`ParseCodexEvent`): `thread.started`
 captures the resumable `thread_id`, `item.completed` `agent_message` items
 stream assistant text, any other non-empty `item.completed` type (e.g.
 `command_execution`, `file_change`, `mcp_tool_call`) surfaces as `EventTool`.
@@ -791,6 +794,9 @@ than the mutable registry name. Threads are named durable
 conversations with a CLI, optional Claude session ID, rolling summary for
 non-resume CLIs, last distillation checkpoint, context-token meter, turn count,
 and update timestamp. Stores are created lazily and saved with tmp+rename.
+`Thread.Snapshot()` returns a torn-free `ThreadState` copy of the scalar
+fields under the thread lock for readers outside the package (chat, status
+surfaces).
 
 `Runner` executes one turn by spawning the adapter's CLI with an optional
 working directory and a three-layer turn-limit policy designed so healthy
@@ -867,9 +873,11 @@ lifecycle knobs: `FAKEAGENT_CHATTER` (N unparseable noise lines at 0.1s
 intervals after init — liveness-not-events tests), `FAKEAGENT_LINGER`
 (seconds to sleep after the result event — result-disarms-stall tests),
 `FAKEAGENT_TRAP_TERM` (ignore SIGTERM — late-output and graceful-kill
-tests), and `FAKEAGENT_CHILD_PIDFILE` (spawn a SIGTERM-ignoring background
+tests), `FAKEAGENT_CHILD_PIDFILE` (spawn a SIGTERM-ignoring background
 child and write its pid — the process-group SIGKILL escalation test kills
-it and asserts it died).
+it and asserts it died), and `FAKEAGENT_DENY_TOOL` (emit one
+`permission_denials` entry on the result line — chat denial-surfacing
+tests).
 
 `Thread` and `ThreadStore` guard against the concurrency B1 background
 dispatch introduces: a background task's goroutine can call `Manager.Dispatch`
@@ -1038,6 +1046,39 @@ missing binary) are narrated and retried on the next dispatch, never
 latched. Read-risk dispatches never widen the sandbox. The sandbox also has
 no network — codex agents cannot `git push`; the dispatch tool description
 points publication at the ship pathway.
+
+## Chat (internal/chat)
+
+The styx chat engine — Architecture A of
+`docs/superpowers/specs/2026-07-24-styx-chat-cli-design.md`: the user talks
+to styx, and styx drives ONE persistent host session (claude or codex)
+underneath via short-lived headless resume turns. Processes are ephemeral;
+the host CLI's own transcript on disk is the conversation. A library
+package by design — the `styx chat` TUI and the planned desktop GUI are
+both frontends over it.
+
+`Conversation` is one chat: a host-sticky thread (name `chat` by default)
+in the owning project's `agent.ThreadStore`. `New` respects host
+stickiness — an existing thread's recorded CLI wins over the requested
+host; only an explicit switch (fresh thread) moves a conversation between
+hosts. `Turn(ctx, msg, onEvent)` runs one headless resume via
+`agent.Runner` (per-turn `--resume`/`exec resume`, stream events to the
+callback, watchdogs and kill handling inherited), serialized per
+Conversation — one session has exactly ONE owner; concurrent appends would
+interleave the host transcript. The store is saved after every turn so a
+crash never loses the session id; a save failure is returned alongside the
+still-valid result. Model and per-turn flags are pinned for the
+conversation's lifetime so the host's prompt-cache prefix stays stable
+(verified token-cost parity depends on identical settings every resume).
+
+Chat turns never pre-grant permissions: claude runs WITHOUT
+`--dangerously-skip-permissions` — un-preapproved tool calls are denied by
+the headless host and surfaced via `TurnResult.Denials` — and codex keeps
+its default read-only sandbox, always with `--skip-git-repo-check`
+(verified: `codex exec` hard-fails outside a git repo without it).
+Permission mediation (per-conversation `--settings` profile) is the
+planned upgrade; until then chat is safe-by-default and denials are always
+visible, never silent.
 
 ## Banner (internal/banner)
 

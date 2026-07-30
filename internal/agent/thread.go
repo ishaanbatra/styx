@@ -35,6 +35,32 @@ type Thread struct {
 	UpdatedAt        time.Time `json:"updated_at"`
 }
 
+// ThreadState is a torn-free copy of a thread's scalar fields for readers
+// outside this package (chat, status surfaces).
+type ThreadState struct {
+	Name             string
+	CLI              string
+	SessionID        string
+	Summary          string
+	LastDistillation string
+	ContextTokens    int
+	ContextWindow    int
+	Turns            int
+	UpdatedAt        time.Time
+}
+
+// Snapshot returns the thread's scalar state under its lock.
+func (t *Thread) Snapshot() ThreadState {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return ThreadState{
+		Name: t.Name, CLI: t.CLI, SessionID: t.SessionID,
+		Summary: t.Summary, LastDistillation: t.LastDistillation,
+		ContextTokens: t.ContextTokens, ContextWindow: t.ContextWindow,
+		Turns: t.Turns, UpdatedAt: t.UpdatedAt,
+	}
+}
+
 // MarshalJSON locks before encoding so ThreadStore.Save (which may run
 // concurrently with a background dispatch's in-place field mutations) never
 // reads a torn Thread.
