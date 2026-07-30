@@ -1071,6 +1071,14 @@ still-valid result. Model and per-turn flags are pinned for the
 conversation's lifetime so the host's prompt-cache prefix stays stable
 (verified token-cost parity depends on identical settings every resume).
 
+`ContextPct` (sensor.go) reports the live session's context fill after a
+turn: the host's own on-disk records are ground truth
+(`agent.HostSessionFor` — claude project transcript, codex rollout file,
+both verified against the hosts' own meters), the thread's runner meter is
+the fallback when records are unreadable, and the adapter's window fills a
+missing denominator. No PTY anywhere — polling files is the verified
+design. `Options.HostInfo` stubs the sensor in tests.
+
 Chat turns never pre-grant permissions: claude runs WITHOUT
 `--dangerously-skip-permissions` — un-preapproved tool calls are denied by
 the headless host and surfaced via `TurnResult.Denials` — and codex keeps

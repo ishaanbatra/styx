@@ -30,6 +30,9 @@ type Options struct {
 	Timeout    time.Duration      // per-turn wall-clock backstop; 0 = none
 	Stall      time.Duration      // per-turn no-output kill; 0 = disabled
 	Adapter    agent.Adapter      // override for tests; nil = production adapter for the host
+	// HostInfo senses the live session's real context fill from the host
+	// CLI's on-disk records; nil = agent.HostSessionFor (tests stub it).
+	HostInfo func(cli, workdir, sessionID string) (agent.HostSession, bool)
 }
 
 // Conversation is one chat: a host-sticky thread resumed turn by turn. Turns
