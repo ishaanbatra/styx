@@ -5,7 +5,7 @@ owns:
   - "testdata/**"
   - "eval/**"
   - "e2e/**"
-last_verified: 2026-07-30 # detached dispatch hardening: by-id adoption, owner-pid guard, submodule-safe sandbox grant, full claude munge
+last_verified: 2026-07-30 # REPL welcome dashboard (internal/banner): two-column TTY launch screen, ThreadStore.Ages
 ---
 
 # Styx Architecture
@@ -1029,6 +1029,22 @@ missing binary) are narrated and retried on the next dispatch, never
 latched. Read-risk dispatches never widen the sandbox. The sandbox also has
 no network — codex agents cannot `git push`; the dispatch tool description
 points publication at the ship pathway.
+
+## Banner (internal/banner)
+
+The REPL's welcome dashboard, inspired by the styx launch-screen mock: a
+spaced `S T Y X` wordmark and tagline over a ◆-ruled divider, then a
+two-column card layout — PROVIDERS (channel, active/missing, routed model),
+QUICK COMMANDS, RECENT THREADS (ages from `ThreadStore.Ages`), TIPS — and a
+`cwd ⎇ branch` footer. `Render(info, width, color)` is a pure function so
+frames are deterministic and table-tested: two columns at ≥84 cols, stacked
+below; rows clip with an ellipsis; color mode styles a red accent + dim
+borders via raw ANSI (no TUI framework dependency) and plain mode emits no
+escapes. `cmd/styx/repl_banner.go` gathers the live data cheaply — binaries
+via LookPath, models from the tier map, threads from every bound project,
+branch by reading `.git/HEAD` directly (worktree `.git` files followed one
+hop), width from `$COLUMNS` — and `cmdREPL` prints the banner only on a
+TTY, keeping piped output identical to before.
 
 ## Budget (internal/budget)
 

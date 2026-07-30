@@ -17,7 +17,10 @@ import (
 
 	"github.com/ishaanbatra/styx/internal/activity"
 	"github.com/ishaanbatra/styx/internal/agent"
+	"github.com/mattn/go-isatty"
+
 	"github.com/ishaanbatra/styx/internal/audit"
+	"github.com/ishaanbatra/styx/internal/banner"
 	"github.com/ishaanbatra/styx/internal/brain"
 	"github.com/ishaanbatra/styx/internal/budget"
 	"github.com/ishaanbatra/styx/internal/channel"
@@ -955,6 +958,12 @@ func cmdREPL(a *app, repos ...string) error {
 		return err
 	}
 	defer cleanup()
+	if isatty.IsTerminal(os.Stdout.Fd()) {
+		for _, line := range banner.Render(s.bannerInfo(), replWidth(), true) {
+			fmt.Println(line)
+		}
+		fmt.Println()
+	}
 	fmt.Printf("styx — %s (%d repo%s) · /status /repos /focus /budget /threads /watch /why /audit /quit\n",
 		s.proj().Name, len(s.bound), plural(len(s.bound)))
 	for {

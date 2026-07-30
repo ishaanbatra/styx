@@ -89,6 +89,26 @@ func (ts *ThreadStore) Get(name, cli string) *Thread {
 	return th
 }
 
+// ThreadAge is one thread's name and last-activity time — the cheap
+// iteration surface for status/banner rendering.
+type ThreadAge struct {
+	Name      string
+	UpdatedAt time.Time
+}
+
+// Ages snapshots every thread's name and update time under the store lock.
+func (ts *ThreadStore) Ages() []ThreadAge {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	out := make([]ThreadAge, 0, len(ts.Threads))
+	for n, th := range ts.Threads {
+		th.mu.Lock()
+		out = append(out, ThreadAge{Name: n, UpdatedAt: th.UpdatedAt})
+		th.mu.Unlock()
+	}
+	return out
+}
+
 // Save writes the store atomically (tmp + rename). ts.mu is held across the
 // entire marshal+write+rename: background dispatch (B1) can run two
 // goroutines on different threads of the same project concurrently (Busy
