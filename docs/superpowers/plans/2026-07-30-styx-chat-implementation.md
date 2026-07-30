@@ -9,9 +9,11 @@
 ## Decisions locked (user, 2026-07-30)
 
 - Scope: brief tasks 1–6. Budget wiring (task 7) deferred to a follow-up.
-- `/rc` relay ships **behind a config flag**, off by default, until phone
-  test 2 (manual, user) confirms a headless-built session shows history on
-  the phone.
+- `/rc` relay: DROPPED (2026-07-30, after the gate test resolved negative —
+  headless sessions can't attach to remote control's server-side session
+  namespace, and the conductor's native in-session /rc covers phone use
+  better than any chat relay could). Chat's `/rc` prints a pointer to the
+  conductor.
 - Permission mediation is gated on a design note (allowlist regeneration vs
   permission-prompt-tool hook); the user approves the mechanism before
   implementation. Until it lands, chat turns run with the host's default
@@ -91,7 +93,7 @@ rc_enabled            = false # flip after phone test 2 passes
    pass through as prompt text); streamed rendering; welcome dashboard via
    `dashboardInfo`; `[styx]` narration via `internal/progress`; denial
    notices. README verb table + ARCHITECTURE.md.
-5. **/rc relay** behind `rc_enabled` (+ `--rc` flag), lifecycle-managed.
+5. **/rc relay** — dropped; see the decision above.
 6. **Permission mediation**: design note in
    `docs/superpowers/specs/` (allowlist regen vs prompt-tool hook) → user
    approval → implement per-conversation profile via `--settings`, denial
@@ -110,5 +112,4 @@ rc_enabled            = false # flip after phone test 2 passes
 
 ## Open items carried
 
-- Phone test 2 (user) gates flipping `rc_enabled` default.
 - Claude 5h/weekly budget signal headlessly (deferred with task 7).

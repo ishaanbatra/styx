@@ -27,12 +27,13 @@ type Routing struct {
 
 // ChatConfig controls `styx chat` (the host-sticky chat surface). Zero
 // values defer: Host to [conductor].host, the threshold to the chat
-// package's 80% default. RCEnabled stays false until the manual phone test
-// confirms remote-control attachment to headless-built sessions.
+// package's 80% default. (An rc_enabled key existed briefly; the /rc relay
+// was dropped 2026-07-30 — headless sessions can't attach to remote
+// control's server-side namespace, and the conductor's native /rc covers
+// the use case. A leftover key in old files is ignored by the decoder.)
 type ChatConfig struct {
 	Host                string  `toml:"host"`                  // claude | codex; "" = [conductor].host
 	HandoffThresholdPct float64 `toml:"handoff_threshold_pct"` // context %% that triggers handoff; 0 = 80
-	RCEnabled           bool    `toml:"rc_enabled"`            // allow the /rc remote-control relay
 }
 
 // OllamaConfig controls the Ollama endpoint, model residency, and startup warming.

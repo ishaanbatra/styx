@@ -5,7 +5,7 @@ owns:
   - "testdata/**"
   - "eval/**"
   - "e2e/**"
-last_verified: 2026-07-30 # rc gate resolved negative: --session-id is a server-side lookup that can't see local headless sessions; relay needs the re-seed path
+last_verified: 2026-07-30 # /rc relay dropped (user decision): conductor's native /rc covers phone use; rc.go and rc_enabled removed
 ---
 
 # Styx Architecture
@@ -205,9 +205,9 @@ Shared pieces:
   the welcome dashboard (chat command card) on a TTY, then a
   `chat›` loop: styx commands `/switch <host>` (state carried via summary),
   `/handoff` (forced), `/budget` (reuses `cmdBudget`), `/threads`
-  (host/session/context line), `/rc` (gated on `[chat] rc_enabled`;
-  promotes via `chat.RCRelay`, re-checks the threshold after the phone
-  drove), `/quit`. Host slash handling per the mapping-table design:
+  (host/session/context line), `/rc` (a pointer: remote control lives on
+  the conductor — see the Chat section for why chat can never attach a
+  phone), `/quit`. Host slash handling per the mapping-table design:
   `hostOnlyCommands` maps interactive-only builtins to actionable notices
   (`/compact` maps to styx's own handoff — the empty-notice sentinel,
   test-pinned); unknown slash commands pass through as prompt text (custom
@@ -1002,23 +1002,19 @@ design. `Options.HostInfo` stubs the sensor in tests.
 routing and budget signals never move a chat. It extracts a summary from
 the live session (same per-host paths as Handoff), then
 `Thread.SwitchCLI` re-homes the thread and the first turn on the new host
-seeds from the carried summary. `RCRelay` (rc.go, gated behind `[chat]
-rc_enabled`) promotes the live claude session to a Remote Control server —
-`claude remote-control --session-id <sid> --name styx-chat`, Remote
-Control's own resume surface (combining `--remote-control` with `--resume`
-is not a documented path) — as a visible foreground child holding the
-conversation's single-owner lock, so no turn interleaves with the phone's.
-GATED WORK — resolved negative 2026-07-30: the promotion path fails for
-headless-built sessions before any phone is involved. `--session-id` is a
-SERVER-side lookup, and the server only knows its own `session_01…`
-namespace, not local transcript UUIDs (the "could not reach the server"
-error is misleading — baseline `claude remote-control` connects fine from
-the same shell, and needs no TTY). The relay must move to the spec's
-re-seed fallback: spawn a fresh remote-control server (it pre-creates a
-server-side session in the cwd) seeded via the handoff summary.
-`rc_enabled` stays false until that lands. Config: `[chat]` in routing.toml
-(`ChatConfig`: `host` defaulting to `[conductor] host`,
-`handoff_threshold_pct` defaulting to the package's 80, `rc_enabled`).
+seeds from the carried summary. There is NO /rc relay: promotion of a
+headless-built session was tested 2026-07-30 and is impossible by design —
+`claude remote-control --session-id` is a SERVER-side lookup and the
+server only knows its own `session_01…` namespace, never local transcript
+UUIDs (the "could not reach the server" error is misleading; baseline
+`claude remote-control` connects fine from the same shell, no TTY needed).
+A re-seed relay was considered and DROPPED (user decision 2026-07-30): the
+best chat could ever offer is a summary-seeded fresh session, while the
+conductor's native in-session /rc attaches the real conversation — so
+phone use routes there. Chat's `/rc` prints that pointer. Config: `[chat]`
+in routing.toml (`ChatConfig`: `host` defaulting to `[conductor] host`,
+`handoff_threshold_pct` defaulting to the package's 80; a leftover
+`rc_enabled` key in older files is ignored).
 
 Handoff (handoff.go): `NeedsHandoff` compares `ContextPct` against
 `Options.HandoffPct` (default 80% — safely below both hosts' own

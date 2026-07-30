@@ -162,11 +162,7 @@ func chatSlash(a *app, conv *chat.Conversation, prof *chat.Profile, in *bufio.Re
 		printChatStatus(conv)
 		return false
 	case "/rc":
-		if !a.routing.Chat.RCEnabled {
-			fmt.Println("◆ /rc relay is gated off ([chat] rc_enabled in routing.toml) until the phone-attachment test passes")
-			return false
-		}
-		runInterruptible(func(ctx context.Context) { runRCRelay(ctx, conv) })
+		fmt.Println("◆ remote control needs a live interactive session — run bare `styx` (claude conductor) and use /rc there; chat's headless sessions can never attach to the phone (server-side session namespace)")
 		return false
 	}
 	if strings.HasPrefix(fields[0], "/") {
@@ -339,23 +335,4 @@ func chatStoreKey(p project.Project) string {
 		return p.ID
 	}
 	return "dir-" + strings.Trim(chatKeyNonAlnum.ReplaceAllString(p.Path, "-"), "-")
-}
-
-// runRCRelay promotes the live session to a Remote Control server (flagged
-// behind [chat] rc_enabled). The child owns the terminal; the turn loop
-// resumes when it exits — then a threshold check runs, since the phone may
-// have driven the session hot.
-func runRCRelay(ctx context.Context, conv *chat.Conversation) {
-	logStatus("promoting session to remote control — exit it to return to chat")
-	if err := chat.RCRelay(ctx, conv); err != nil {
-		fmt.Fprintf(os.Stderr, "✗ rc relay: %v\n", err)
-		return
-	}
-	if pct, need := conv.NeedsHandoff(); need {
-		if err := conv.Handoff(ctx); err != nil {
-			logStatus("context %.0f%% but handoff failed: %v", pct, err)
-			return
-		}
-		logStatus("context %.0f%% after remote drive — handed off; run /rc again to re-attach the phone", pct)
-	}
 }

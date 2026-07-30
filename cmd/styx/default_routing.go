@@ -218,8 +218,6 @@ haiku  = "haiku"
 host = ""
 # context %% that triggers an invisible handoff to a fresh session (0 = 80)
 handoff_threshold_pct = 80
-# /rc remote-control relay (leave off until the phone attachment test passes)
-rc_enabled = false
 
 # ── Conductor (frontier-brain launcher + MCP toolbelt) ──
 [conductor]

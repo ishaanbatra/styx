@@ -77,9 +77,10 @@ VERBS
   version                   Print the styx version
 
 CHAT
-  Slash commands: /switch /grant /budget /handoff /threads /rc /quit
+  Slash commands: /switch /grant /budget /handoff /threads /quit
   Denied claude tools prompt allow once/always/deny; /grant writes widens
-  the codex sandbox for the session
+  the codex sandbox for the session. For phone remote control use the
+  conductor (bare styx) and /rc inside it
 
 CONFIG
   ~/.config/styx/routing.toml      routes (you edit)
