@@ -184,7 +184,9 @@ func TestTurnReply(t *testing.T) {
 }
 
 func TestDefaultModel(t *testing.T) {
-	s := &replSession{}
+	s := &replSession{tiers: map[string]string{
+		"fable": "fable", "opus": "opus", "sonnet": "sonnet", "haiku": "haiku",
+	}}
 	tests := []struct {
 		name     string
 		dispatch brain.Dispatch
@@ -209,6 +211,26 @@ func TestDefaultModel(t *testing.T) {
 			name:     "cloud default",
 			dispatch: brain.Dispatch{Thread: "claude"},
 			want:     "sonnet",
+		},
+		{
+			name:     "codex default is the CLI's own",
+			dispatch: brain.Dispatch{Thread: "codex"},
+			want:     "",
+		},
+		{
+			name:     "codex drops a hallucinated claude tier",
+			dispatch: brain.Dispatch{Thread: "codex", Model: "sonnet"},
+			want:     "",
+		},
+		{
+			name:     "codex keeps an explicit non-tier model",
+			dispatch: brain.Dispatch{Thread: "codex", Model: "gpt-5.5-codex"},
+			want:     "gpt-5.5-codex",
+		},
+		{
+			name:     "agy default is the CLI's own",
+			dispatch: brain.Dispatch{Thread: "agy"},
+			want:     "",
 		},
 	}
 

@@ -9,7 +9,10 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/mattn/go-isatty"
+
 	"github.com/ishaanbatra/styx/internal/attribution"
+	"github.com/ishaanbatra/styx/internal/banner"
 	"github.com/ishaanbatra/styx/internal/graph"
 	"github.com/ishaanbatra/styx/internal/guidance"
 	"github.com/ishaanbatra/styx/internal/launcher"
@@ -98,6 +101,15 @@ func launchConductor(a *app, repos []string, resumeSession *string) error {
 		extras = append(extras, ep.Path)
 		fmt.Fprintf(&extraNote, "- %s: %s (pass in dispatch extra_roots to give threads access)\n", ep.Name, ep.Path)
 		graphProjects = append(graphProjects, ep)
+	}
+	// The welcome dashboard belongs to the conductor front door (the spec'd
+	// interactive surface); it prints before any status narration so the
+	// cards sit at the top of the scrollback once the host owns the TTY.
+	if isatty.IsTerminal(os.Stdout.Fd()) {
+		for _, line := range banner.Render(launchBannerInfo(a.routing.Tiers, a.routing.Brain.Model, graphProjects), bannerWidth(), true) {
+			fmt.Println(line)
+		}
+		fmt.Println()
 	}
 	if bin, ok := graph.Available(); ok {
 		ensureGraphsFresh(bin, graphProjects) // background; dies with the session

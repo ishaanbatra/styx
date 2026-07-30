@@ -55,6 +55,7 @@ type replSession struct {
 	summarize    func(ctx context.Context, text string) (string, error) // cheap local summarizer
 	thresholdPct float64                                                // = a.routing.Brain.ContextThresholdPct
 	distillModel string                                                 // = a.routing.Tiers["haiku"]
+	brainModel   string                                                 // = a.routing.Brain.Model (local Ollama brain)
 	limits       map[string]agent.CLILimits                             // per-CLI turn limits (backstop + stall) from routing.toml
 	brain        brain.Brain
 	glob         *memory.Store // cross-project
@@ -286,7 +287,7 @@ func (s *replSession) runDispatches(ctx context.Context, utterance string, ds []
 	for i, d := range ds {
 		requestedModel := s.defaultModel(d)
 		model, degraded := s.resolveModel(requestedModel)
-		line := fmt.Sprintf("◆ %s·%s › %s", d.Thread, requestedModel, d.Rationale)
+		line := fmt.Sprintf("◆ %s › %s", threadLabel(d.Thread, requestedModel), d.Rationale)
 		if degraded {
 			line += " (fable hot this week → opus)"
 		}
@@ -363,7 +364,7 @@ func (s *replSession) runOneDispatch(ctx context.Context, d brain.Dispatch, mode
 		roots = append(roots, rp.Path)
 	}
 	// 2. audit — tagged with the resolved project, not s.focus (may differ in multi-repo sessions)
-	s.auditf(audit.KindDispatch, d.Thread+"·"+model, bp.proj.ID, map[string]string{"msg": d.Message})
+	s.auditf(audit.KindDispatch, threadLabel(d.Thread, model), bp.proj.ID, map[string]string{"msg": d.Message})
 	// 3. Local one-shot branches.
 	if d.Thread == "ollama" || d.Thread == "mlx" {
 		send := s.ollamaSend
@@ -490,17 +491,43 @@ func (s *replSession) startMirrorTicker() func() {
 }
 
 // defaultModel fills d.Model when the brain omitted it.
+// defaultModel picks the model for a dispatch the brain left unpinned. The
+// claude tier names (sonnet/opus/…) only mean something to the claude CLI:
+// codex and agy get no model at all — their CLIs run their own defaults — and
+// a claude tier the brain hallucinated onto them ("codex·sonnet") is dropped
+// rather than passed to a CLI that would exit on it.
 func (s *replSession) defaultModel(d brain.Dispatch) string {
-	if d.Model != "" {
-		return d.Model
-	}
-	if d.Thread == "ollama" {
+	switch d.Thread {
+	case "ollama":
+		if d.Model != "" {
+			return d.Model
+		}
 		return "qwen2.5-coder:7b"
-	}
-	if d.Thread == "mlx" {
+	case "mlx":
+		if d.Model != "" {
+			return d.Model
+		}
 		return channelmlx.DefaultModel
+	case "claude":
+		if d.Model != "" {
+			return d.Model
+		}
+		return "sonnet"
+	default:
+		if _, claudeTier := s.tiers[d.Model]; d.Model != "" && !claudeTier {
+			return d.Model
+		}
+		return ""
 	}
-	return "sonnet"
+}
+
+// threadLabel renders "thread·model" for narration and audit, or just the
+// thread when the model is the CLI's own default ("").
+func threadLabel(thread, model string) string {
+	if model == "" {
+		return thread
+	}
+	return thread + "·" + model
 }
 
 // resolveModel maps a tier to a CLI model id, degrading fable -> opus when
@@ -758,6 +785,7 @@ func newREPLSession(a *app, repos ...string) (*replSession, func(), error) {
 		summarize:    summarize,
 		thresholdPct: a.routing.Brain.ContextThresholdPct,
 		distillModel: a.routing.Tiers["haiku"],
+		brainModel:   a.routing.Brain.Model,
 		limits:       agentLimits(a.routing),
 		brain:        b,
 		glob:         glob,
@@ -959,7 +987,7 @@ func cmdREPL(a *app, repos ...string) error {
 	}
 	defer cleanup()
 	if isatty.IsTerminal(os.Stdout.Fd()) {
-		for _, line := range banner.Render(s.bannerInfo(), replWidth(), true) {
+		for _, line := range banner.Render(s.bannerInfo(), bannerWidth(), true) {
 			fmt.Println(line)
 		}
 		fmt.Println()

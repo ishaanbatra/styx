@@ -5,7 +5,7 @@ owns:
   - "testdata/**"
   - "eval/**"
   - "e2e/**"
-last_verified: 2026-07-30 # REPL welcome dashboard (internal/banner): two-column TTY launch screen, ThreadStore.Ages
+last_verified: 2026-07-30 # welcome dashboard on the conductor launch (banner_info.go); per-thread dispatch model defaults + claude-only distill model
 ---
 
 # Styx Architecture
@@ -206,7 +206,13 @@ Shared pieces:
   performs an interactive handoff, or stores explicit memory. If the brain is
   unavailable, the session asks the user for a manual thread choice instead of
   failing closed. It also resolves brain tier names through `[tiers]` and
-  degrades hot fable usage to opus via `budget.Tracker.ModelCount`. Each
+  degrades hot fable usage to opus via `budget.Tracker.ModelCount`.
+  `defaultModel` fills a dispatch the brain left unpinned per thread: claude
+  gets `sonnet`, ollama/mlx their local defaults, and codex/agy get no model
+  at all (their CLIs run their own defaults) — a claude tier the brain
+  hallucinated onto them ("codex·sonnet") is dropped rather than passed to a
+  CLI that would exit on it. `threadLabel` renders narration/audit tags
+  without a trailing `·` when the model is the CLI's own default. Each
   session also opens a per-project audit log and `/audit` tails the last 20
   records. Session cleanup stores a best-effort distillation back to project
   memory and closes open stores/logs.
@@ -949,7 +955,10 @@ not a crash, the session is intact, and recovery would clear the id and
 re-run on a dead context — destroying exactly the resumable state a restart
 needs. When a resume-capable thread crosses its
 configured context threshold, the manager asks the live session for a structured
-handoff using the distill model, writes that distillation to memory when an
+handoff using the distill model (`distillModelFor`: the claude-tier
+`DistillModel` only on claude threads — tier names like "haiku" don't
+resolve on other CLIs, so codex/agy distill on their CLI's own default),
+writes that distillation to memory when an
 embedder/store are configured, clears the session ID, and starts the next turn
 fresh. `StatusLines` renders compact thread state for the brain and `/status`.
 `Handoff` opens an interactive Claude session for an existing Claude thread and
@@ -1032,7 +1041,7 @@ points publication at the ship pathway.
 
 ## Banner (internal/banner)
 
-The REPL's welcome dashboard, inspired by the styx launch-screen mock: a
+The welcome dashboard, inspired by the styx launch-screen mock: a
 spaced `S T Y X` wordmark and tagline over a ◆-ruled divider, then a
 two-column card layout — PROVIDERS (channel, active/missing, routed model),
 QUICK COMMANDS, RECENT THREADS (ages from `ThreadStore.Ages`), TIPS — and a
@@ -1040,11 +1049,19 @@ QUICK COMMANDS, RECENT THREADS (ages from `ThreadStore.Ages`), TIPS — and a
 frames are deterministic and table-tested: two columns at ≥84 cols, stacked
 below; rows clip with an ellipsis; color mode styles a red accent + dim
 borders via raw ANSI (no TUI framework dependency) and plain mode emits no
-escapes. `cmd/styx/repl_banner.go` gathers the live data cheaply — binaries
-via LookPath, models from the tier map, threads from every bound project,
-branch by reading `.git/HEAD` directly (worktree `.git` files followed one
-hop), width from `$COLUMNS` — and `cmdREPL` prints the banner only on a
-TTY, keeping piped output identical to before.
+escapes. `cmd/styx/banner_info.go` gathers the live data cheaply — binaries
+via LookPath, claude/codex models from the tier map, the ollama row's model
+from `[brain]` (the one model a styx process itself runs), branch by reading
+`.git/HEAD` directly (worktree `.git` files followed one hop), width from
+`$COLUMNS` — and both interactive front doors print it, TTY-only, keeping
+piped output identical to before. The shared `dashboardInfo` core is
+specialized per surface: the conductor launch (`launchBannerInfo`, printed
+by `launchConductor` before any status narration) shows the MCP toolbelt
+(`dispatch`, `dispatch_parallel`, `collect`, `budget_status`, `recall`) as
+its command card and reads thread ages straight from each bound project's
+on-disk store (`storedThreadAges`, no Manager); the classic REPL
+(`bannerInfo`, printed by `cmdREPL`) shows verb + slash commands and reads
+ages from its live bound Managers.
 
 ## Budget (internal/budget)
 
@@ -1807,7 +1824,9 @@ direct stdio passthrough, and never mutates the user's host configuration.
 (`target.Resolve` on the
 first repo, or `resolveGlobalTarget("")` for bare `styx`, falling back to
 the plain cwd when that fails with `ErrNotInGitRepo` and no explicit
-target was given), loads
+target was given), prints the welcome dashboard (see "Banner" — TTY-only,
+before any status narration so the cards top the scrollback once the host
+owns the terminal), loads
 `internal/guidance.Load(project.Path)` for the base system-prompt content,
 then assembles the final guidance via the pure `conductorGuidance(base,
 focusName, extraNote, prefs, userPrefs string) string`: it appends a "This

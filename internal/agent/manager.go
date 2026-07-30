@@ -90,6 +90,16 @@ func (m *Manager) limitsFor(cli string) CLILimits {
 	return l
 }
 
+// distillModelFor keeps the claude-tier distill model out of other CLIs'
+// argv: tier names like "haiku" only resolve on the claude CLI, so codex/agy
+// threads distill on their CLI's own default model instead.
+func (m *Manager) distillModelFor(cli string) string {
+	if cli == "claude" {
+		return m.DistillModel
+	}
+	return ""
+}
+
 // BoardLabel namespaces an activity-board key by project so two projects each
 // running a like-named thread (e.g. both "codex") never collide on the single
 // board a conductor server or REPL session shares across every bound project.
@@ -348,7 +358,7 @@ func (m *Manager) maybeDistill(ctx context.Context, th *Thread, ad Adapter) {
 	lim := m.limitsFor(th.CLI)
 	run := &Runner{Adapter: ad, Thread: th, WorkDir: m.Project.Path,
 		Timeout: lim.Timeout, StallTimeout: lim.Stall, FirstEventTimeout: m.FirstEvent}
-	res, err := run.Send(ctx, distillPrompt, m.DistillModel, nil, false)
+	res, err := run.Send(ctx, distillPrompt, m.distillModelFor(th.CLI), nil, false)
 	if err != nil || res.Text == "" {
 		return // best-effort; the next turn will retry
 	}
