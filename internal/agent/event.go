@@ -28,7 +28,34 @@ type Event struct {
 	InputTokens  int // total context tokens (input + cache creation + cache reads)
 	OutputTokens int
 	IsError      bool
-	Denials      []string // EventResult only: tool calls the host denied un-prompted (headless runs deny instead of asking)
+	Denials      []Denial // EventResult only: tool calls the host denied un-prompted (headless runs deny instead of asking)
+}
+
+// Denial is one tool call the host denied. Target is the FULL primary input
+// (whole command, file path, URL, pattern) — permission mediation derives
+// exact allow-rules from it, so it is never truncated; render with String()
+// for display.
+type Denial struct {
+	Tool   string
+	Target string
+}
+
+// String renders a denial for narration ("Bash: rm -rf build", first line
+// only for multi-line commands).
+func (d Denial) String() string {
+	if d.Target == "" {
+		return d.Tool
+	}
+	return d.Tool + ": " + firstLine(d.Target)
+}
+
+// Rule renders the claude permission rule that would allow exactly this
+// call: `Tool(target)`, or the bare tool name when there is no target.
+func (d Denial) Rule() string {
+	if d.Target == "" {
+		return d.Tool
+	}
+	return d.Tool + "(" + d.Target + ")"
 }
 
 // claudeLine mirrors the subset of claude's stream-json protocol styx reads.
@@ -86,16 +113,12 @@ func ParseClaudeEvent(line []byte) (Event, bool) {
 		}
 		return Event{Type: EventText, Text: text}, true
 	case "result":
-		var denials []string
+		var denials []Denial
 		for _, d := range l.PermissionDenials {
 			if d.ToolName == "" {
 				continue
 			}
-			label := d.ToolName
-			if target := claudeToolTarget(d.ToolInput); target != "" {
-				label += ": " + target
-			}
-			denials = append(denials, label)
+			denials = append(denials, Denial{Tool: d.ToolName, Target: denialTarget(d.ToolInput)})
 		}
 		return Event{
 			Type:         EventResult,
@@ -209,6 +232,39 @@ func claudeToolTarget(input json.RawMessage) string {
 	switch {
 	case m.Command != "":
 		return firstLine(m.Command)
+	case m.FilePath != "":
+		return m.FilePath
+	case m.Path != "":
+		return m.Path
+	case m.URL != "":
+		return m.URL
+	case m.Pattern != "":
+		return m.Pattern
+	}
+	return ""
+}
+
+// denialTarget extracts a denied call's FULL primary input — unlike
+// claudeToolTarget it never truncates, because permission mediation derives
+// exact allow-rules from it (a first-line-only command would mint a rule
+// that never matches the real call).
+func denialTarget(input json.RawMessage) string {
+	if len(input) == 0 {
+		return ""
+	}
+	var m struct {
+		Command  string `json:"command"`
+		FilePath string `json:"file_path"`
+		Path     string `json:"path"`
+		URL      string `json:"url"`
+		Pattern  string `json:"pattern"`
+	}
+	if err := json.Unmarshal(input, &m); err != nil {
+		return ""
+	}
+	switch {
+	case m.Command != "":
+		return strings.TrimSpace(m.Command)
 	case m.FilePath != "":
 		return m.FilePath
 	case m.Path != "":

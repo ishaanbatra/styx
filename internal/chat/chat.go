@@ -43,6 +43,10 @@ type Options struct {
 	// CodexSessionsDir overrides the rollout location for tests; "" =
 	// ~/.codex/sessions.
 	CodexSessionsDir string
+	// SettingsPath is the claude permission profile passed as --settings on
+	// every claude turn (see permissions.go). "" runs without a profile —
+	// every un-preapproved tool call is denied.
+	SettingsPath string
 }
 
 // Conversation is one chat: a host-sticky thread resumed turn by turn. Turns
@@ -50,10 +54,11 @@ type Options struct {
 // and two processes appending turns to the same host session would interleave
 // its transcript.
 type Conversation struct {
-	mu      sync.Mutex
-	opts    Options
-	adapter agent.Adapter
-	thread  *agent.Thread
+	mu       sync.Mutex
+	opts     Options
+	adapter  agent.Adapter
+	thread   *agent.Thread
+	writable bool // codex sandbox widened via GrantWrites; session-scoped
 }
 
 // New opens (or starts) the named conversation. Host stickiness: when the
@@ -136,7 +141,11 @@ func (c *Conversation) Turn(ctx context.Context, msg string, onEvent func(agent.
 		FirstEventTimeout: agent.DefaultFirstEventTimeout,
 		OnEvent:           onEvent,
 	}
-	res, err := run.Send(ctx, msg, c.opts.Model, c.turnArgs(), true)
+	// readOnly=false widens ONLY the codex sandbox (workspace-write); on
+	// claude it would mean --dangerously-skip-permissions, which chat never
+	// passes — claude grants flow through the --settings profile instead.
+	readOnly := !(c.Host() == "codex" && c.writable)
+	res, err := run.Send(ctx, msg, c.opts.Model, c.turnArgs(), readOnly)
 	if serr := c.opts.Store.Save(); serr != nil && err == nil {
 		err = fmt.Errorf("save chat thread: %w", serr)
 	}
@@ -160,10 +169,16 @@ func (c *Conversation) seedMessage(msg string) string {
 
 // turnArgs are the pinned per-turn extra flags. Codex always gets
 // --skip-git-repo-check: chat runs wherever the user is, repo or not
-// (verified: codex exec hard-fails outside a git repo without it).
+// (verified: codex exec hard-fails outside a git repo without it). Claude
+// gets the permission profile via --settings — same flag and path every
+// turn, keeping the invocation (and prompt-cache prefix) stable while the
+// file's contents carry the grants.
 func (c *Conversation) turnArgs() []string {
 	if c.Host() == "codex" {
 		return []string{"--skip-git-repo-check"}
+	}
+	if c.opts.SettingsPath != "" {
+		return []string{"--settings", c.opts.SettingsPath}
 	}
 	return nil
 }

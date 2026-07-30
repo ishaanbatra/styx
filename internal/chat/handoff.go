@@ -105,6 +105,7 @@ func (c *Conversation) Switch(ctx context.Context, host string) error {
 	}
 	c.thread.SwitchCLI(host, summary)
 	c.adapter = c.adapterFor(host)
+	c.writable = false // a sandbox grant never crosses hosts
 	if err := c.opts.Store.Save(); err != nil {
 		return fmt.Errorf("save switch state: %w", err)
 	}

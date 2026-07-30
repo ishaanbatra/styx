@@ -5,7 +5,7 @@ owns:
   - "testdata/**"
   - "eval/**"
   - "e2e/**"
-last_verified: 2026-07-30 # classic REPL deleted (repl.go, brain Decide engine, promptfoo harness); styx chat is the conversational surface
+last_verified: 2026-07-30 # chat permission mediation (Option A): --settings profile + allow once/always/deny retry, codex /grant writes; structured agent.Denial
 ---
 
 # Styx Architecture
@@ -213,9 +213,15 @@ Shared pieces:
   test-pinned); unknown slash commands pass through as prompt text (custom
   commands work headlessly, verified). Every turn streams via
   `printChatEvent` (text + `· tool: target` lines; the result line prints
-  nothing — both hosts already streamed the final text), then narrates
-  `TurnResult.Denials` and runs the invisible threshold handoff with its
-  one-line notice. Ctrl-C cancels the in-flight action, not the chat
+  nothing — both hosts already streamed the final text). Denials then
+  mediate (`mediateDenials`): each denied call prompts allow once / always
+  / deny (default deny), grants land in the conversation's `chat.Profile`
+  (`loadChatProfile`, keyed like the thread store), and the turn retries on
+  the same session — which already holds the denied attempt, so the model
+  continues instead of restarting — bounded by `maxMediationRounds` (3);
+  once-grants revert after the retry. `/grant writes` widens the codex
+  sandbox for the session. Still-standing denials are narrated, and the
+  invisible threshold handoff runs with its one-line notice. Ctrl-C cancels the in-flight action, not the chat
   (`runInterruptible`).
 - `repl.go` — REMOVED 2026-07-30. The classic v0.2 REPL (local-brain
   `Decide` loop, `cmdREPL`, one-shot `cmdBrainTurn`) was deleted once `styx
@@ -671,9 +677,13 @@ target pulled from the tool's `input` — command first line, file path, path,
 URL, or search pattern, via `claudeToolTarget`/`firstLine`), and final `result`
 events carry the answer plus real usage (normal input, cache creation input,
 and cache-read input tokens) and `Denials` — the result line's
-`permission_denials` entries rendered `"<tool>: <target>"` (headless runs
-deny un-preapproved tools instead of prompting; chat surfaces these, and
-`TurnResult.Denials` carries them to callers). For codex (`ParseCodexEvent`): `thread.started`
+`permission_denials` entries as structured `Denial{Tool, Target}` values
+(headless runs deny un-preapproved tools instead of prompting;
+`TurnResult.Denials` carries them to callers). `Denial.Target` is the FULL
+primary input via `denialTarget` — never truncated, because
+`Denial.Rule()` derives the exact `Tool(target)` allow-rule from it (a
+first-line-only command would mint a rule that never matches);
+`Denial.String()` renders the display form. For codex (`ParseCodexEvent`): `thread.started`
 captures the resumable `thread_id`, `item.completed` `agent_message` items
 stream assistant text, any other non-empty `item.completed` type (e.g.
 `command_execution`, `file_change`, `mcp_tool_call`) surfaces as `EventTool`.
@@ -1024,9 +1034,21 @@ Chat turns never pre-grant permissions: claude runs WITHOUT
 the headless host and surfaced via `TurnResult.Denials` — and codex keeps
 its default read-only sandbox, always with `--skip-git-repo-check`
 (verified: `codex exec` hard-fails outside a git repo without it).
-Permission mediation (per-conversation `--settings` profile) is the
-planned upgrade; until then chat is safe-by-default and denials are always
-visible, never silent.
+
+Permission mediation (permissions.go — Option A of the 2026-07-30 design
+note, user-approved): `Profile` is a per-conversation claude settings file
+(`{"permissions":{"allow":[...]}}`) under
+`state/chat/<key>.settings.json`, created eagerly and passed as
+`--settings` on EVERY claude turn — the flag and path are pinned so the
+prompt-cache prefix stays stable; only the file's contents change.
+`AllowAlways` persists a rule; `AllowOnce` grants and returns a revert the
+caller runs after the retry. Rules come from `agent.Denial.Rule()`
+(`Tool(full target)` — exact-match). Codex has no headless per-tool
+allowlist, so its mediation axis is the sandbox: `GrantWrites` (frontend
+`/grant writes`) widens the conversation's codex turns to
+`workspace-write`, session-scoped only (never persisted — no durable
+privileged grants), reset by `Switch`, and structurally unable to reach
+claude (where readOnly=false would mean skip-permissions).
 
 ## Banner (internal/banner)
 
@@ -2785,6 +2807,7 @@ should rotate the migrated keys.
 ~/.config/styx/state/memory/<id>.db         per-project memory sqlite
 ~/.config/styx/state/memory/global.db       shared cross-project memory
 ~/.config/styx/state/audit/<id>/*.jsonl     per-session audit trails (classic-REPL era)
+~/.config/styx/state/chat/<key>.settings.json  per-conversation claude permission profile
 ~/.config/styx/state/threads/<id>.json      agent-thread state
 ~/.config/styx/state/tasks/<run-id>.json    background-task state mirrors (crash honesty)
 ~/.config/styx/state/intel/<id>/index.json  per-project codebase intel

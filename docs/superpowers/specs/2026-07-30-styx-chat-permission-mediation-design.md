@@ -1,7 +1,8 @@
 # Styx chat — permission mediation design note
 
 **Date:** 2026-07-30
-**Status:** Awaiting mechanism approval (user gate from the 2026-07-30 chat plan)
+**Status:** Option A approved (user, 2026-07-30) and implemented
+(`internal/chat/permissions.go`, `cmd/styx/chat.go` mediation loop)
 **Context:** `docs/superpowers/specs/2026-07-24-styx-chat-cli-design.md` calls
 permission mediation "the main engineering cost of A" and defers the
 mechanism choice to this note. Current state: chat turns run

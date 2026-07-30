@@ -23,6 +23,7 @@ import (
 	"github.com/ishaanbatra/styx/internal/banner"
 	"github.com/ishaanbatra/styx/internal/channel"
 	"github.com/ishaanbatra/styx/internal/chat"
+	"github.com/ishaanbatra/styx/internal/paths"
 	"github.com/ishaanbatra/styx/internal/project"
 	"github.com/ishaanbatra/styx/internal/target"
 )
@@ -33,7 +34,7 @@ import (
 var hostOnlyCommands = map[string]string{
 	"/compact":     "", // "" = styx's own handoff replaces it
 	"/config":      "interactive-only in the host CLI",
-	"/permissions": "interactive-only; permission profiles land with chat permission mediation",
+	"/permissions": "styx mediates: denied claude tools prompt allow once/always/deny; codex writes via /grant writes",
 	"/login":       "run `claude` or `codex login` in another terminal",
 	"/logout":      "run the host CLI directly",
 	"/model":       "set [chat] host/model in routing.toml (identical settings keep the prompt cache warm)",
@@ -54,15 +55,20 @@ func cmdChat(a *app, args ...string) error {
 	if host == "" {
 		host = a.routing.Conductor.Host
 	}
+	prof, err := loadChatProfile(chatStoreKey(p))
+	if err != nil {
+		return err
+	}
 	limits := agentLimits(a.routing)
 	och := rawChannel(a.channels["ollama"])
 	conv, err := chat.New(chat.Options{
-		WorkDir:    p.Path,
-		Store:      store,
-		Host:       host,
-		HandoffPct: a.routing.Chat.HandoffThresholdPct,
-		Timeout:    limits[host].Timeout,
-		Stall:      limits[host].Stall,
+		WorkDir:      p.Path,
+		Store:        store,
+		Host:         host,
+		HandoffPct:   a.routing.Chat.HandoffThresholdPct,
+		Timeout:      limits[host].Timeout,
+		Stall:        limits[host].Stall,
+		SettingsPath: prof.Path(),
 		Summarize: func(ctx context.Context, text string) (string, error) {
 			resp, serr := och.Send(ctx, channel.Request{Model: a.routing.Brain.Model, Prompt: text})
 			return resp.Text, serr
@@ -87,7 +93,7 @@ func cmdChat(a *app, args ...string) error {
 		}
 		fmt.Println()
 	}
-	fmt.Printf("styx chat — %s on %s · /switch /budget /handoff /threads /quit\n", p.Name, conv.Host())
+	fmt.Printf("styx chat — %s on %s · /switch /grant /budget /handoff /threads /quit\n", p.Name, conv.Host())
 
 	in := bufio.NewReader(os.Stdin)
 	for {
@@ -101,7 +107,7 @@ func cmdChat(a *app, args ...string) error {
 		if line == "" {
 			continue
 		}
-		if quit := chatSlash(a, conv, line); quit {
+		if quit := chatSlash(a, conv, prof, in, line); quit {
 			return nil
 		}
 	}
@@ -109,7 +115,7 @@ func cmdChat(a *app, args ...string) error {
 
 // chatSlash handles one input line; returns true to quit. Non-command lines
 // run a turn.
-func chatSlash(a *app, conv *chat.Conversation, line string) bool {
+func chatSlash(a *app, conv *chat.Conversation, prof *chat.Profile, in *bufio.Reader, line string) bool {
 	fields := strings.Fields(line)
 	switch fields[0] {
 	case "/quit", "/exit":
@@ -141,6 +147,17 @@ func chatSlash(a *app, conv *chat.Conversation, line string) bool {
 			fmt.Fprintf(os.Stderr, "✗ %v\n", err)
 		}
 		return false
+	case "/grant":
+		if len(fields) < 2 || fields[1] != "writes" {
+			fmt.Println("usage: /grant writes  (widens the codex sandbox to workspace-write for this session)")
+			return false
+		}
+		if err := conv.GrantWrites(); err != nil {
+			fmt.Fprintf(os.Stderr, "✗ %v\n", err)
+			return false
+		}
+		logStatus("codex sandbox widened to workspace-write for this chat session (not persisted)")
+		return false
 	case "/threads":
 		printChatStatus(conv)
 		return false
@@ -155,7 +172,7 @@ func chatSlash(a *app, conv *chat.Conversation, line string) bool {
 	if strings.HasPrefix(fields[0], "/") {
 		if note, known := hostOnlyCommands[fields[0]]; known {
 			if note == "" { // /compact -> styx's own handoff
-				return chatSlash(a, conv, "/handoff")
+				return chatSlash(a, conv, prof, in, "/handoff")
 			}
 			fmt.Printf("◆ %s is not available in styx chat — %s\n", fields[0], note)
 			return false
@@ -163,14 +180,32 @@ func chatSlash(a *app, conv *chat.Conversation, line string) bool {
 		// Unknown slash commands are custom host commands: verified to work
 		// as plain prompt text; fall through.
 	}
-	runInterruptible(func(ctx context.Context) { chatTurn(ctx, conv, line) })
+	runInterruptible(func(ctx context.Context) { chatTurn(ctx, conv, prof, in, line) })
 	return false
 }
 
-// chatTurn runs one turn with streamed rendering, then narrates denials and
-// performs the invisible threshold handoff.
-func chatTurn(ctx context.Context, conv *chat.Conversation, msg string) {
+// chatTurn runs one turn with streamed rendering, mediates any permission
+// denials (allow once / always / deny, then retry on the same session),
+// and performs the invisible threshold handoff.
+func chatTurn(ctx context.Context, conv *chat.Conversation, prof *chat.Profile, in *bufio.Reader, msg string) {
 	res, err := conv.Turn(ctx, msg, printChatEvent)
+	// A retry re-sends the same message on the same session: the transcript
+	// already holds the denied attempt, so the model continues rather than
+	// restarting. Bounded — new denials can only prompt maxMediationRounds
+	// times before the remainder is narrated as denied.
+	for rounds := 0; err == nil && len(res.Denials) > 0 && rounds < maxMediationRounds; rounds++ {
+		reverts, granted := mediateDenials(conv, prof, in, res.Denials)
+		if !granted {
+			break
+		}
+		logStatus("retrying with granted permissions")
+		res, err = conv.Turn(ctx, msg, printChatEvent)
+		for _, revert := range reverts {
+			if rerr := revert(); rerr != nil {
+				logStatus("revert once-grant: %v", rerr)
+			}
+		}
+	}
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			fmt.Fprintln(os.Stderr, "✗ interrupted")
@@ -180,7 +215,7 @@ func chatTurn(ctx context.Context, conv *chat.Conversation, msg string) {
 		return
 	}
 	for _, d := range res.Denials {
-		logStatus("%s wanted to run %s — denied (permission profiles land with chat permission mediation)", conv.Host(), d)
+		logStatus("%s wanted to run %s — denied", conv.Host(), d)
 	}
 	if pct, need := conv.NeedsHandoff(); need {
 		if herr := conv.Handoff(ctx); herr != nil {
@@ -189,6 +224,50 @@ func chatTurn(ctx context.Context, conv *chat.Conversation, msg string) {
 		}
 		logStatus("context %.0f%% — handed off to a fresh %s session", pct, conv.Host())
 	}
+}
+
+// maxMediationRounds bounds grant->retry cycles per user message; denials
+// still standing afterwards are narrated, not re-prompted.
+const maxMediationRounds = 3
+
+// mediateDenials prompts allow once / always / deny for each denied tool
+// call and applies grants to the profile. Returns the once-grant reverts
+// (run after the retry) and whether anything was granted.
+func mediateDenials(conv *chat.Conversation, prof *chat.Profile, in *bufio.Reader, denials []agent.Denial) (reverts []func() error, granted bool) {
+	for _, d := range denials {
+		fmt.Printf("⚠ %s wants to run %s — allow once / always / deny? [o/a/D]: ", conv.Host(), d)
+		line, err := in.ReadString('\n')
+		if err != nil {
+			return reverts, granted // EOF: leave remaining denials denied
+		}
+		switch strings.ToLower(strings.TrimSpace(line)) {
+		case "a", "always":
+			if err := prof.AllowAlways(d.Rule()); err != nil {
+				fmt.Fprintf(os.Stderr, "✗ %v\n", err)
+				continue
+			}
+			granted = true
+		case "o", "once":
+			revert, err := prof.AllowOnce(d.Rule())
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "✗ %v\n", err)
+				continue
+			}
+			reverts = append(reverts, revert)
+			granted = true
+		}
+	}
+	return reverts, granted
+}
+
+// loadChatProfile opens the conversation's claude permission profile under
+// the styx state dir, keyed like the thread store.
+func loadChatProfile(key string) (*chat.Profile, error) {
+	stateDir, err := paths.StateDir()
+	if err != nil {
+		return nil, err
+	}
+	return chat.LoadProfile(filepath.Join(stateDir, "chat", key+".settings.json"))
 }
 
 // printChatEvent renders one streamed event. Final result text already

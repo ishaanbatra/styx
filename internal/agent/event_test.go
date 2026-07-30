@@ -40,7 +40,7 @@ func TestParseClaudeEvent(t *testing.T) {
 			name: "result with permission denials",
 			line: `{"type":"result","subtype":"success","result":"partial","session_id":"abc-123","permission_denials":[{"tool_name":"Bash","tool_use_id":"tu-1","tool_input":{"command":"rm -rf build"}},{"tool_name":"Write","tool_input":{"file_path":"main.go"}}]}`,
 			want: Event{Type: EventResult, Text: "partial", SessionID: "abc-123",
-				Denials: []string{"Bash: rm -rf build", "Write: main.go"}},
+				Denials: []Denial{{Tool: "Bash", Target: "rm -rf build"}, {Tool: "Write", Target: "main.go"}}},
 			ok: true,
 		},
 		{

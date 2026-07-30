@@ -20,7 +20,7 @@ type TurnResult struct {
 	InputTokens  int
 	OutputTokens int
 	Model        string   // model the host actually used, when its records say ("" otherwise)
-	Denials      []string // tool calls the host denied un-prompted (headless runs deny instead of asking)
+	Denials      []Denial // tool calls the host denied un-prompted (headless runs deny instead of asking)
 }
 
 // errPostResultCut cancels a turn whose output is complete but whose process

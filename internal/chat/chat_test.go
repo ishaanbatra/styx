@@ -170,7 +170,7 @@ func TestTurnSurfacesDenials(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Turn: %v", err)
 	}
-	if len(res.Denials) != 1 || !strings.HasPrefix(res.Denials[0], "Bash") {
-		t.Errorf("Denials = %v, want one Bash entry", res.Denials)
+	if len(res.Denials) != 1 || res.Denials[0].Tool != "Bash" || res.Denials[0].Target != "denied-cmd" {
+		t.Errorf("Denials = %v, want one Bash denied-cmd entry", res.Denials)
 	}
 }
