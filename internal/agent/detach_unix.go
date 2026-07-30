@@ -20,7 +20,10 @@ func detachSysProcAttr(cmd *exec.Cmd) {
 // turn's whole process group by pid alone: SIGTERM, up to grace for the
 // group to flush and exit (observed via the reaper channel when this
 // process spawned it, a pid probe otherwise), then a group SIGKILL sweep —
-// ESRCH (already gone) is the happy case.
+// ESRCH (already gone) is the happy case. It returns only once the direct
+// process is confirmed dead (bounded), so the caller's post-kill drain sees
+// the final flush and a retry's O_TRUNC re-spawn cannot race a dying
+// writer.
 func killDetachedGroup(pid int, grace time.Duration, exitCh chan struct{}) {
 	_ = syscall.Kill(-pid, syscall.SIGTERM)
 	deadline := time.Now().Add(grace)
@@ -28,6 +31,10 @@ func killDetachedGroup(pid int, grace time.Duration, exitCh chan struct{}) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	_ = syscall.Kill(-pid, syscall.SIGKILL)
+	confirm := time.Now().Add(2 * time.Second) // SIGKILL is not ignorable; this converges fast
+	for time.Now().Before(confirm) && detachedAlive(pid, exitCh) {
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 // pidAlive probes a non-child pid (signal 0). EPERM still means alive.

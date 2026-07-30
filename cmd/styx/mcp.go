@@ -681,6 +681,10 @@ func cmdMCP(a *app, args []string) error {
 	os.Stdout = os.Stderr
 	defer func() { os.Stdout = protocolOut }()
 	err := srv.Serve(ctx, os.Stdin, protocolOut)
+	// Detach the watches BEFORE removing the mirror: cancelling first lets
+	// in-flight runFns return ErrWatchDetached (no outcome rows, no board
+	// Done frames) instead of racing a post-removal mirror rewrite.
+	cancel()
 	// Remove the watch mirror file on shutdown (mirrors the REPL's identical
 	// cleanup) so a later `styx watch` shows the "no live activity" nudge
 	// instead of this server's stale final frame.

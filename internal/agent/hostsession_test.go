@@ -110,3 +110,60 @@ func TestClaudeHostSession(t *testing.T) {
 		t.Error("unknown session id must report not-found")
 	}
 }
+
+// TestClaudeHostSessionMungeAndFallback: claude replaces EVERY
+// non-alphanumeric rune with '-' (underscores included), and when the
+// munged dir still misses, the unique session id is found by glob — so
+// sensing never silently skips a project over path spelling.
+func TestClaudeHostSessionMungeAndFallback(t *testing.T) {
+	dir := t.TempDir()
+	line := `{"type":"assistant","message":{"model":"m","usage":{"input_tokens":5,"output_tokens":5}}}` + "\n"
+
+	underscoreDir := filepath.Join(dir, "-Users-x-my-repo")
+	if err := os.MkdirAll(underscoreDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(underscoreDir, "sess-u.jsonl"), []byte(line), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := ClaudeHostSession(dir, "/Users/x/my_repo", "sess-u"); !ok {
+		t.Error("underscore workdir must munge to '-' and be found")
+	}
+
+	// A dir whose name styx cannot predict (claude's long-path hash scheme)
+	// is still reachable through the session-id glob.
+	oddDir := filepath.Join(dir, "-Users-x-somethi-a1b2c3")
+	if err := os.MkdirAll(oddDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(oddDir, "sess-g.jsonl"), []byte(line), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := ClaudeHostSession(dir, "/Users/x/something-very-different", "sess-g"); !ok {
+		t.Error("unpredictable project dir must be found via the session-id glob")
+	}
+}
+
+// TestHostSessionTruncatedScanIsNotFound: a transcript line past the
+// scanner cap aborts the read mid-file — the sensor must report not-found
+// (fall back to the meter) rather than serve stale pre-truncation values as
+// host truth.
+func TestHostSessionTruncatedScanIsNotFound(t *testing.T) {
+	dir := t.TempDir()
+	projDir := filepath.Join(dir, "-w")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	big := make([]byte, 9*1024*1024) // > the 8MB scanner cap
+	for i := range big {
+		big[i] = 'a'
+	}
+	content := `{"type":"assistant","message":{"model":"early","usage":{"input_tokens":1,"output_tokens":1}}}` + "\n" +
+		string(big) + "\n"
+	if err := os.WriteFile(filepath.Join(projDir, "sess-big.jsonl"), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := ClaudeHostSession(dir, "/w", "sess-big"); ok {
+		t.Error("truncated scan must report not-found, not stale early values")
+	}
+}

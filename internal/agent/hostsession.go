@@ -14,7 +14,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"strings"
+	"regexp"
 )
 
 // HostSession is what a host CLI's own session records report.
@@ -82,11 +82,24 @@ func CodexHostSession(sessionsDir, sessionID string) (HostSession, bool) {
 
 // ClaudeHostSession reads the project transcript for sessionID under
 // projectsDir (layout: <dir>/<munged-workdir>/<session-id>.jsonl, where
-// claude munges '/' and '.' in the working directory to '-'). Model and
-// context size come from the last assistant message's usage: input + cache
-// creation + cache reads + output is the conversation as the model sees it.
+// claude munges every non-alphanumeric rune of the resolved working
+// directory to '-'). When the munged path misses (symlinks, claude's
+// long-path hash suffix), the session id is unique enough to find by
+// globbing every project dir. Model and context size come from the last
+// assistant message's usage: input + cache creation + cache reads + output
+// is the conversation as the model sees it.
 func ClaudeHostSession(projectsDir, workdir, sessionID string) (HostSession, bool) {
+	if resolved, err := filepath.EvalSymlinks(workdir); err == nil {
+		workdir = resolved
+	}
 	path := filepath.Join(projectsDir, claudeProjectDir(workdir), sessionID+".jsonl")
+	if _, err := os.Stat(path); err != nil {
+		matches, gerr := filepath.Glob(filepath.Join(projectsDir, "*", sessionID+".jsonl"))
+		if gerr != nil || len(matches) == 0 {
+			return HostSession{}, false
+		}
+		path = matches[0]
+	}
 
 	type transcriptLine struct {
 		Type    string `json:"type"`
@@ -147,15 +160,19 @@ func HostSessionFor(cli, workdir, sessionID string) (HostSession, bool) {
 	return HostSession{}, false
 }
 
+// claudeNonAlnum matches every rune claude's project-dir munge replaces.
+var claudeNonAlnum = regexp.MustCompile(`[^a-zA-Z0-9]`)
+
 // claudeProjectDir munges a working directory the way claude names its
-// per-project transcript folders: '/' and '.' become '-'.
+// per-project transcript folders: every non-alphanumeric rune becomes '-'.
 func claudeProjectDir(workdir string) string {
-	return strings.NewReplacer("/", "-", ".", "-").Replace(workdir)
+	return claudeNonAlnum.ReplaceAllString(workdir, "-")
 }
 
 // scanLines streams a jsonl file line-by-line through fn. False when the
-// file cannot be opened; oversized or malformed lines are skipped, not
-// fatal — host files are another program's private format.
+// file cannot be opened OR the scan aborted early (a line past the buffer
+// cap): a partial read must report not-found so callers fall back to the
+// meter instead of adopting stale mid-file values as host truth.
 func scanLines(path string, fn func([]byte)) bool {
 	f, err := os.Open(path)
 	if err != nil {
@@ -167,5 +184,5 @@ func scanLines(path string, fn func([]byte)) bool {
 	for sc.Scan() {
 		fn(sc.Bytes())
 	}
-	return true
+	return sc.Err() == nil
 }

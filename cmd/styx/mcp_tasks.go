@@ -46,13 +46,14 @@ const (
 // taskSpec is what the registry needs about a dispatch for ordering rules
 // and status rendering.
 type taskSpec struct {
-	Project   string // registry alias as passed ("" = launch-dir project)
-	ProjectID string // resolved stable project id (ordering key)
-	Thread    string // resolved thread name (cli-defaulted)
-	CLI       string
-	Model     string
-	Risk      string // read | edit (ship is rejected at spawn)
-	Signals   string // routing signals of the message; persisted so an adopted completion's outcome row keeps them
+	Project    string // registry alias as passed ("" = launch-dir project)
+	ProjectID  string // resolved stable project id (ordering key)
+	Thread     string // resolved thread name (cli-defaulted)
+	CLI        string
+	Model      string
+	Risk       string // read | edit (ship is rejected at spawn)
+	Signals    string // routing signals of the message; persisted so an adopted completion's outcome row keeps them
+	Background bool   // true = background:true dispatch; persisted so adopted outcome rows keep the flag
 }
 
 // bgTask is one background dispatch. Fields are guarded by the registry
@@ -391,9 +392,11 @@ func (r *taskRegistry) persistLocked(t *bgTask) {
 	writeTaskFile(r.dir, t)
 }
 
-// taskFile is the JSON state mirror of one task. It exists for crash honesty
-// — orphan reporting after a dead server — never for resumption: results are
-// in-memory only, so an uncollected finish is a reported loss.
+// taskFile is the JSON state mirror of one task: the full collect payload
+// (result, error, timeout phase/evidence) plus the detached adoption seed
+// (pid, stream files, signals, background flag, owner pid), enabling result
+// recovery and live re-adoption after a restart. Only never-started work is
+// a reported loss.
 type taskFile struct {
 	RunID            string         `json:"run_id"`
 	ID               string         `json:"id"`
@@ -411,6 +414,8 @@ type taskFile struct {
 	TimeoutPhase     string         `json:"timeout_phase,omitempty"`
 	TimeoutSawOutput bool           `json:"timeout_saw_output,omitempty"`
 	PID              int            `json:"pid,omitempty"`
+	OwnerPID         int            `json:"owner_pid,omitempty"`
+	Background       bool           `json:"background,omitempty"`
 	Output           string         `json:"output,omitempty"`
 	Stderr           string         `json:"stderr,omitempty"`
 	Signals          string         `json:"signals,omitempty"`
@@ -428,6 +433,7 @@ func writeTaskFile(dir string, t *bgTask) {
 		Created: t.Created, Started: t.Started, Finished: t.Finished,
 		Err: t.Err, TimeoutPhase: t.TimeoutPhase, TimeoutSawOutput: t.TimeoutSawOutput,
 		PID: t.PID, Output: t.Output, Stderr: t.Stderr, Result: t.Result,
+		OwnerPID: os.Getpid(), Background: t.Spec.Background,
 		Claimed: t.Claimed,
 	}
 	b, err := json.MarshalIndent(tf, "", "  ")
@@ -446,13 +452,15 @@ func writeTaskFile(dir string, t *bgTask) {
 	}
 }
 
-// adoptOrphanedTaskFiles scans dir at server start: an unclaimed file from a
-// previous lifetime is a loss (queued/running died with the server;
-// done/error results lived only in that server's memory) and is flipped to
-// orphaned on disk — EXCEPT timeout tasks, whose collect payload is fully
-// on disk and survives the restart as-is. Everything unclaimed is returned
-// for adoption. Claimed files finished more than maxClaimedAge ago are
-// pruned. Best-effort throughout: unreadable files are narrated and skipped.
+// adoptOrphanedTaskFiles scans dir at server start. Files owned by another
+// LIVE styx mcp (owner_pid probe) are left entirely alone — adopting them
+// would double-supervise one turn. Reconstructible unclaimed files survive
+// as themselves (timeout/error/done-with-result/running-with-pid); only
+// genuinely lost states — queued, running without a pid, done without a
+// persisted result — flip to orphaned on disk. Everything unclaimed (and
+// unowned) is returned for adoption. Claimed files finished more than
+// maxClaimedAge ago are pruned along with their stream files. Best-effort
+// throughout: unreadable files are narrated and skipped.
 //
 // Deviation from the task brief: the brief's on-disk orphan-flip write
 // (MarshalIndent/WriteFile/Rename) swallowed its errors. That violates the
@@ -487,10 +495,22 @@ func adoptOrphanedTaskFiles(dir string, maxClaimedAge time.Duration) []taskFile 
 		}
 		if tf.Claimed {
 			if !tf.Finished.IsZero() && time.Since(tf.Finished) > maxClaimedAge {
-				if err := os.Remove(path); err != nil {
-					logStatus("task prune %s: %v", e.Name(), err)
+				for _, p := range []string{path, tf.Output, tf.Stderr} {
+					if p == "" {
+						continue
+					}
+					if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+						logStatus("task prune %s: %v", filepath.Base(p), err)
+					}
 				}
 			}
+			continue
+		}
+		if tf.OwnerPID > 0 && tf.OwnerPID != os.Getpid() && agent.PIDAlive(tf.OwnerPID) {
+			// Another live styx mcp owns this task (two hosts, one state
+			// dir): adopting it would give two watchers kill authority over
+			// one turn and double-record its outcome. Leave it entirely
+			// alone.
 			continue
 		}
 		// Fully-reconstructible tasks survive the restart as themselves:
@@ -538,7 +558,7 @@ func (r *taskRegistry) adoptOrphans(files []taskFile) {
 		t := &bgTask{
 			ID: id, RunID: tf.RunID,
 			Spec: taskSpec{Project: tf.Project, ProjectID: tf.ProjectID, Thread: tf.Thread,
-				CLI: tf.CLI, Model: tf.Model, Risk: tf.Risk, Signals: tf.Signals},
+				CLI: tf.CLI, Model: tf.Model, Risk: tf.Risk, Signals: tf.Signals, Background: tf.Background},
 			State: tf.State, Created: tf.Created, Started: tf.Started,
 			Finished: tf.Finished, Err: tf.Err, Result: tf.Result,
 			TimeoutPhase: tf.TimeoutPhase, TimeoutSawOutput: tf.TimeoutSawOutput,
@@ -562,7 +582,7 @@ func (r *taskRegistry) adoptRunning(tf taskFile, run func(context.Context, strin
 	t := &bgTask{
 		ID: id, RunID: tf.RunID,
 		Spec: taskSpec{Project: tf.Project, ProjectID: tf.ProjectID, Thread: tf.Thread,
-			CLI: tf.CLI, Model: tf.Model, Risk: tf.Risk, Signals: tf.Signals},
+			CLI: tf.CLI, Model: tf.Model, Risk: tf.Risk, Signals: tf.Signals, Background: tf.Background},
 		State: taskRunning, Created: tf.Created, Started: tf.Started,
 		PID: tf.PID, Output: tf.Output, Stderr: tf.Stderr,
 		run: run,

@@ -50,23 +50,52 @@ func linkedWorktree(t *testing.T) (mainDir, wtDir string) {
 	return mainDir, wtDir
 }
 
-// TestGitMainWorktreeRoot: a linked worktree reports the main worktree's
-// root (where its real git dir lives); a normal repo and a non-repo report
-// nothing to grant.
-func TestGitMainWorktreeRoot(t *testing.T) {
+// TestGitExternalGitDir: a linked worktree reports its real git dir (the
+// main repo's .git — never the parent checkout, which would over-grant); a
+// normal repo and a non-repo definitively report nothing to grant.
+func TestGitExternalGitDir(t *testing.T) {
 	mainDir, wtDir := linkedWorktree(t)
-	root, ok := gitMainWorktreeRoot(context.Background(), wtDir)
-	if !ok {
-		t.Fatal("linked worktree must report a root to grant")
+	gitDir, found, definitive := gitExternalGitDir(wtDir)
+	if !found || !definitive {
+		t.Fatalf("linked worktree: found=%v definitive=%v", found, definitive)
 	}
-	if root != mainDir {
-		t.Errorf("root = %q, want %q", root, mainDir)
+	// git reports the COMMON dir: <main>/.git (the worktree's own metadata
+	// lives under it) — the grant is that dir, nothing wider.
+	if gitDir != filepath.Join(mainDir, ".git") {
+		t.Errorf("gitDir = %q, want %q", gitDir, filepath.Join(mainDir, ".git"))
 	}
-	if _, ok := gitMainWorktreeRoot(context.Background(), mainDir); ok {
-		t.Error("a normal repo's git dir is inside it — nothing to grant")
+	if _, found, definitive := gitExternalGitDir(mainDir); found || !definitive {
+		t.Error("a normal repo's git dir is inside it — nothing to grant, definitively")
 	}
-	if _, ok := gitMainWorktreeRoot(context.Background(), t.TempDir()); ok {
-		t.Error("a non-repo has nothing to grant")
+	if _, found, definitive := gitExternalGitDir(t.TempDir()); found || !definitive {
+		t.Error("a non-repo has nothing to grant, definitively")
+	}
+}
+
+// TestGitExternalGitDirSubmodule: a submodule's git dir is the
+// superproject's .git/modules/<name> — the grant must be exactly that dir,
+// NOT its parent (which would hand the sandbox every submodule's hooks and
+// config in the superproject).
+func TestGitExternalGitDirSubmodule(t *testing.T) {
+	subSrc, _ := linkedWorktree(t) // any repo works as a submodule source
+	superDir := filepath.Join(t.TempDir(), "super")
+	if err := os.MkdirAll(superDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitHere(t, superDir, "init", "-q")
+	gitHere(t, superDir, "-c", "protocol.file.allow=always", "submodule", "add", "-q", subSrc, "sub")
+	subDir := filepath.Join(superDir, "sub")
+	if r, err := filepath.EvalSymlinks(superDir); err == nil {
+		superDir = r
+	}
+
+	gitDir, found, definitive := gitExternalGitDir(subDir)
+	if !found || !definitive {
+		t.Fatalf("submodule: found=%v definitive=%v", found, definitive)
+	}
+	want := filepath.Join(superDir, ".git", "modules", "sub")
+	if gitDir != want {
+		t.Errorf("gitDir = %q, want exactly the submodule's git dir %q", gitDir, want)
 	}
 }
 
@@ -97,8 +126,8 @@ func TestManagerCodexWorktreeAutoGrant(t *testing.T) {
 	if rerr != nil {
 		t.Fatal(rerr)
 	}
-	if !strings.Contains(string(b), "--add-dir "+mainDir) {
-		t.Errorf("edit-risk codex args missing --add-dir %s:\n%s", mainDir, b)
+	if !strings.Contains(string(b), "--add-dir "+filepath.Join(mainDir, ".git")) {
+		t.Errorf("edit-risk codex args missing --add-dir %s:\n%s", filepath.Join(mainDir, ".git"), b)
 	}
 
 	if err := os.Remove(log); err != nil {

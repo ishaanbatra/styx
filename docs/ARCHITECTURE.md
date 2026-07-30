@@ -5,7 +5,7 @@ owns:
   - "testdata/**"
   - "eval/**"
   - "e2e/**"
-last_verified: 2026-07-30 # detached background dispatches: turns survive styx mcp restarts, live re-adoption, persisted results
+last_verified: 2026-07-30 # detached dispatch hardening: by-id adoption, owner-pid guard, submodule-safe sandbox grant, full claude munge
 ---
 
 # Styx Architecture
@@ -614,8 +614,9 @@ synchronously when the next step needs the result or call `collect` with
 `wait:true` and optional `task_id`/`timeout_s` for a blocking read that streams
 heartbeats; heed the distinct `background_done: "DONE: ... — call collect"`
 notice on later tool results; same-thread/same-project edit-risk tasks queue
-rather than parallelize; `risk=ship` never backgrounds; orphaned tasks are reported if the
-mcp session ends), a rating-outcomes section (call
+rather than parallelize; `risk=ship` never backgrounds; background turns run
+detached and survive server restarts — only never-started work is reported
+orphaned), a rating-outcomes section (call
 `rate_dispatch` with a thread/task id and one-line note on notably good or bad
 outcomes, feeding styx's learning loop), working style conventions (plan
 before dispatch, reuse threads, consult memory, check budget, and — new in
@@ -956,15 +957,19 @@ then best-effort ingests a summary back into thread state and memory.
 
 **Host-session sensing (`internal/agent/hostsession.go`).** The host CLIs
 keep their own on-disk session records — claude's project transcripts under
-`~/.claude/projects/<munged-workdir>/<session-id>.jsonl` (last assistant
-message: `message.model` + `usage`, where input + cache creation + cache
-reads + output is the context as the model sees it) and codex's rollout
+`~/.claude/projects/<munged-workdir>/<session-id>.jsonl` — the dir name
+munges every non-alphanumeric rune of the (symlink-resolved) workdir to
+`-`, with a session-id glob fallback for unpredictable names — where the
+last assistant message's `message.model` + `usage` (input + cache creation
++ cache reads + output) is the context as the model sees it and codex's rollout
 files under `~/.codex/sessions/YYYY/MM/DD/rollout-*-<session-id>.jsonl`
 (`turn_context.model`, `token_count.last_token_usage`, `task_started.
 model_context_window`). `HostSessionFor(cli, workdir, sessionID)` reads them
 into a `HostSession{Model, ContextTokens, ContextWindow}`; the parsers
 (`ClaudeHostSession`/`CodexHostSession`) take their base dirs as parameters
-so tests use fixture files. After every successful turn `Manager.senseHost`
+so tests use fixture files; a scan truncated by an oversized line reports
+not-found rather than serving stale mid-file values. After every successful
+turn `Manager.senseHost`
 (via the `Manager.HostInfo` hook, wired to `HostSessionFor` by the REPL and
 conductor; nil in unit tests) adopts the host's numbers: `TurnResult.Model`
 is backfilled when the dispatch named no model — flowing into the result
@@ -982,10 +987,17 @@ group — children don't die with their parent there), deliberately NOT tied
 to any context: the work outlives whichever styx spawned it. Observation is
 separable from execution — `Send` tails the output file through the same
 event parser, board recording, and watchdog policy as the attached Runner
-(line-level liveness, spawn tripwire, result-disarm with a grace-bounded
-drain, wall-clock backstop measured from spawn or `AdoptStarted`), kills via
-direct group signals by pid alone (`killDetachedGroup`: TERM, grace, group
-KILL sweep; a reaper goroutine prevents zombies while the spawner lives),
+(line-level liveness with the stall watchdog gated on first output — zero
+output is a hung SPAWN, preserving the manager's free retry — spawn
+tripwire, result-disarm with a grace-bounded drain, wall-clock backstop
+measured from spawn or `AdoptStarted`; single lines are capped at 4MB,
+oversized stretches discarded), kills via direct group signals by pid alone
+(`killDetachedGroup`: TERM, grace, group KILL sweep, then bounded
+confirmation of death so the post-kill drain sees the final flush and a
+retry's O_TRUNC cannot race a dying writer; a reaper goroutine prevents
+zombies while the spawner lives; Windows spawns with DETACHED_PROCESS so
+closing the terminal cannot take the turn down, and kills terminate
+immediately — nothing graceful exists to offer),
 and treats its context's cancellation as **stop watching, never kill**:
 `ErrWatchDetached` means the turn keeps running and stays adoptable.
 `DispatchSpec.Detach *DetachedIO{OutputPath, ErrPath, OnStart(pid),
@@ -994,21 +1006,29 @@ lifecycle intact (seeding, evidence-gated retry — suppressed in adopt mode —
 host sensing, budget, board); `AdoptPID > 0` switches to watch-only adoption
 of a prior lifetime's turn, where the file replays the stream so far
 (recovering the session id, or the entire result of a turn that finished
-while nobody watched) before the tail goes live. The subprocess-bounding
+while nobody watched) before the tail goes live. `PIDAlive` and
+`KillDetached` are the exported probes the cmd layer uses on persisted
+pids (ownership checks; killing a pid whose adoption failed so it never
+runs unsupervised). The subprocess-bounding
 rule holds through supervision: whichever server is watching enforces the
 limits, re-armed on adoption from the persisted start time.
 
 **Codex sandbox pre-flight (`internal/agent/worktree.go`).** Codex's
-workspace-write sandbox scopes writes to the working directory, but a linked
-git worktree's real git dir lives in the MAIN repo's `.git/worktrees/<name>`
-— outside that scope — so commits from a worktree-rooted project silently
-fail. `gitMainWorktreeRoot` detects the layout deterministically (a bounded
-`git rev-parse --git-common-dir` resolving outside the project); for
-edit-risk codex dispatches `Manager.Dispatch` widens the sandbox with
-`--add-dir <main-root>` (`codexSandboxRoots`, resolved once per Manager and
-narrated via `Logf`). Read-risk dispatches never widen the sandbox. The
-sandbox also has no network — codex agents cannot `git push`; the dispatch
-tool description points publication at the ship pathway.
+workspace-write sandbox scopes writes to the working directory, but some git
+layouts keep the repo's REAL git dir outside it — a linked worktree's in the
+main repo's `.git`, a submodule's in the superproject's
+`.git/modules/<name>`, `--separate-git-dir` anywhere — so commits from such
+a project silently fail. `gitExternalGitDir` detects the layout
+deterministically (a bounded `git rev-parse --git-common-dir` resolving
+outside the project) and the grant is exactly that git dir — never its
+parent, which for a submodule would hand the sandbox every submodule's
+hooks and config. For edit-risk codex dispatches `Manager.Dispatch` widens
+the sandbox with `--add-dir <git-dir>` (`codexSandboxRoots`, narrated via
+`Logf`). Definitive answers cache per Manager; probe FAILURES (git timeout,
+missing binary) are narrated and retried on the next dispatch, never
+latched. Read-risk dispatches never widen the sandbox. The sandbox also has
+no network — codex agents cannot `git push`; the dispatch tool description
+points publication at the ship pathway.
 
 ## Budget (internal/budget)
 
@@ -1838,24 +1858,16 @@ is currently alive, matching the project's "no daemons" rule. Background
 work's context is therefore always this one root, never a per-call context
 from the tool invocation that spawned it.
 
-**Startup task-state wiring.** Right after constructing `d`, `cmdMCP` resolves
-`paths.TasksDir()`, `paths.EnsureDir`s it, and — narrating any failure via
-`logStatus` and continuing without persistence rather than failing startup —
-sets `d.reg.dir = dir` so `Spawn`/completion/`Claim` start mirroring task
-state to disk. It then calls `adoptOrphanedTaskFiles(dir, 7*24*time.Hour)`
-(see "Startup orphan adoption" below) and, when it finds unclaimed files from
-a previous `styx mcp` lifetime, feeds them to `d.reg.adoptOrphans(orphans)`
-and narrates the count via `logStatus` — a crashed or killed prior process's
-in-flight/finished-but-uncollected background tasks resurface as `o1`, `o2`,
-… entries in this session's `collect`/status line instead of vanishing
-silently. Finally `cmdMCP` builds the full tool set as
-`withBackgroundStatus(append(mcpTools(a), conductorTools(d)...), d.reg)`.
-Before `srv.Serve`, `cmdMCP` starts `go preloadOllamaModels(a)` only when
-`[ollama].preload_models = true` (default `false`). The fire-and-forget,
-20s-timeout best-effort call warms `a.routing.Brain.Model` and
-`a.routing.Brain.EmbedModel` through `/api/generate` using the configured
-`[ollama].keep_alive`, overlapping with the host handshake. Failures are
-narrated via `logStatus` (stderr) and never fatal — ollama may simply be down.
+**Startup task-state wiring.** Right after constructing `d`, `cmdMCP`
+resolves `paths.TasksDir()`, `paths.EnsureDir`s it, and — narrating any
+failure via `logStatus` — sets `d.reg.dir` and runs the startup scan (see
+"Startup adoption" below): running-with-pid files go to
+`d.adoptRunningTask` (live re-adoption), everything else to
+`d.reg.adoptOrphans`, and the narration reports the three-way split —
+re-adopted live / finished preserved / lost. On shutdown, `cmdMCP` cancels
+the root context BEFORE `removeMirror`, so in-flight watches detach
+(`ErrWatchDetached`, no outcome rows, no board Done frames) instead of
+racing a post-removal mirror rewrite.
 
 **Progress notifications (`_meta.progressToken`).** `Server` carries a
 mutex-guarded `enc *json.Encoder` (`s.write(v any) error`, `s.mu`-serialized)
@@ -2088,7 +2100,7 @@ REPL loop.
   `onEvent` "streaming (N events)" chatter. On completion the claimed task's
   `collectOne` shape returns inline, shaped by `awaitedResult`:
   `{task_id, status: "done", thread, cli, text, tokens_in, tokens_out,
-  model, duration_s}` for success (a superset of the old sync result that
+  model, duration_s, queued_s}` for success (a superset of the old sync result that
   now always carries `task_id`), and the **structured timeout payload**
   `{task_id, status: "timeout", error, timeout_phase, note, thread, cli}`
   for a timeout — the task was just claimed, so flattening it to an error
@@ -2254,14 +2266,15 @@ REPL loop.
   preserves the original cheap read exactly:
   - **Non-waiting with `task_id`**: `d.reg.Get(task_id)` first — an unknown id
     is a loud `fmt.Errorf`, never a silent empty result. Live tasks
-    (`taskQueued`/`taskRunning`) return `{task_id, status, elapsed_s}`
+    (`taskQueued`/`taskRunning`) return `{task_id, status, elapsed_s,
+    queued_s}`
     (`elapsed_s` since `Created`, rounded to 0.1s) plus `queued_behind` when
     the task names a specific blocker; nothing is claimed. Terminal tasks
     are **claimed as a side effect of being collected**: `taskDone` returns a
     fresh map seeded with `task_id`/`status: "done"` and every key copied
-    from `tk.Result`; `taskError`/`taskOrphaned` return `{task_id, status,
-    error, thread, cli}` and likewise claim; `taskTimeout` returns the same
-    shape plus `timeout_phase` and the phase/CLI/evidence-keyed `note`
+    from `tk.Result` plus `queued_s`; `taskError`/`taskOrphaned` return
+    `{task_id, status, error, thread, cli, queued_s}` and likewise claim;
+    `taskTimeout` returns the same shape plus `timeout_phase` and the phase/CLI/evidence-keyed `note`
     (`timeoutNote`, see "States" below). Claimed tasks stop appearing in
     the unfiltered surfaces but remain fetchable by id for the process
     lifetime.
@@ -2370,9 +2383,11 @@ results to the caller.
   workspace only. The payload also carries `timeout_phase`; both phase and
   evidence persist to the task file (`timeout_phase`,
   `timeout_saw_output`). `mcp_await`'s `taskHeartbeat` renders the state as
-  `⏱ timeout` (`taskLine` prints the plain state word). At startup, `cmdMCP`
-  narrates adopted prior-lifetime tasks with lost and survived-timeout
-  counts split — a preserved timeout task is not announced as a loss.
+  `⏱ timeout` (`taskLine` prints the plain state word). Adoption resolves the manager by the persisted stable
+  `ProjectID` (`managerForID`), never the alias — and files owned by
+  another LIVE server (`owner_pid` probe) are left entirely alone, so two
+  concurrent servers never double-supervise one turn. See "Startup
+  adoption" for the categories and the three-way startup narration.
 - **Monotonic ids** — `newTaskRegistry(rootCtx, limit)` builds an empty
   registry; `Spawn` assigns ids `t1`, `t2`, … in a mutex-guarded `r.seq`
   counter, monotonic within one server lifetime. Orphans adopted from a

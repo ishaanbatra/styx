@@ -13,8 +13,10 @@ package agent
 // so far (recovering the session id and even the full result of a turn that
 // finished while nobody watched), then the tail goes live and the watchdogs
 // re-arm. The subprocess-bounding rule holds through supervision: whichever
-// server is watching enforces the limits, re-armed on adoption from the
-// persisted start time.
+// server is watching enforces the limits. On adoption the wall-clock
+// backstop re-arms from the persisted start time; stall detection restarts
+// from adoption (replayed lines carry no timestamps), so a pre-adoption
+// stall earns one fresh stall window before the kill.
 
 import (
 	"bytes"
@@ -180,7 +182,10 @@ func (r *DetachedRunner) Send(ctx context.Context, msg, model string, extra []st
 			return finish()
 		case !resultSeen && !parsedSeen && r.FirstEventTimeout > 0 && time.Since(started) > r.FirstEventTimeout:
 			return TurnResult{}, kill(TimeoutSpawn, r.FirstEventTimeout)
-		case !resultSeen && r.StallTimeout > 0 && time.Since(lastLine) > r.StallTimeout:
+		case !resultSeen && sawOutput && r.StallTimeout > 0 && time.Since(lastLine) > r.StallTimeout:
+			// sawOutput gate: zero output is a hung SPAWN (the tripwire above
+			// owns it, and only the spawn phase earns the manager's free
+			// retry) — matching the attached runner's lastLineAt==0 skip.
 			return TurnResult{}, kill(TimeoutStall, r.StallTimeout)
 		case !resultSeen && r.Timeout > 0 && time.Since(started) > r.Timeout:
 			return TurnResult{}, kill(TimeoutDeadline, r.Timeout)
@@ -271,11 +276,18 @@ func finishTurn(th *Thread, res TurnResult) {
 	th.UpdatedAt = time.Now()
 }
 
+// tailLineCap bounds a single buffered line, matching the attached
+// scanner's cap; an oversized newline-free stretch is discarded (not fed to
+// fn) rather than accumulating without bound.
+const tailLineCap = 4 * 1024 * 1024
+
 // tailReader incrementally reads complete lines from a growing file,
 // buffering partial writes until their newline arrives.
 type tailReader struct {
-	f       *os.File
-	pending []byte
+	f          *os.File
+	pending    []byte
+	buf        []byte
+	discarding bool // an over-cap line is being skipped until its newline
 }
 
 func newTailReader(path string) (*tailReader, error) {
@@ -283,16 +295,15 @@ func newTailReader(path string) (*tailReader, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &tailReader{f: f}, nil
+	return &tailReader{f: f, buf: make([]byte, 64*1024)}, nil
 }
 
 // Drain feeds every complete new line to fn.
 func (t *tailReader) Drain(fn func([]byte)) {
-	buf := make([]byte, 64*1024)
 	for {
-		n, err := t.f.Read(buf)
+		n, err := t.f.Read(t.buf)
 		if n > 0 {
-			t.pending = append(t.pending, buf[:n]...)
+			t.pending = append(t.pending, t.buf[:n]...)
 		}
 		if err != nil || n == 0 {
 			break
@@ -301,10 +312,18 @@ func (t *tailReader) Drain(fn func([]byte)) {
 	for {
 		i := bytes.IndexByte(t.pending, '\n')
 		if i < 0 {
+			if len(t.pending) > tailLineCap {
+				t.pending = t.pending[:0]
+				t.discarding = true
+			}
 			return
 		}
 		line := t.pending[:i]
 		t.pending = t.pending[i+1:]
+		if t.discarding {
+			t.discarding = false // the tail of the oversized line; drop it
+			continue
+		}
 		if len(bytes.TrimSpace(line)) > 0 {
 			fn(line)
 		}
@@ -312,3 +331,12 @@ func (t *tailReader) Drain(fn func([]byte)) {
 }
 
 func (t *tailReader) Close() { _ = t.f.Close() }
+
+// PIDAlive reports whether pid is a live process — the ownership/adoption
+// probe callers outside this package use on persisted detached pids.
+func PIDAlive(pid int) bool { return pidAlive(pid) }
+
+// KillDetached group-kills a detached turn by pid alone. For callers whose
+// supervision of an adopted pid is ending in error: a detached process must
+// never be left running unsupervised.
+func KillDetached(pid int, grace time.Duration) { killDetachedGroup(pid, grace, nil) }

@@ -251,3 +251,27 @@ func TestManagerDispatchAdopt(t *testing.T) {
 		t.Errorf("adoption must not invoke the CLI (args log grew by %d bytes)", len(after)-len(before))
 	}
 }
+
+// TestDetachedSilentSpawnIsSpawnPhase: a detached turn that never produced a
+// byte is a hung SPAWN even when the stall limit is tighter than the spawn
+// limit — the stall watchdog must not arm before first output, or the
+// manager's free spawn-retry never fires for detached dispatches.
+func TestDetachedSilentSpawnIsSpawnPhase(t *testing.T) {
+	t.Setenv("FAKEAGENT_SLEEP", "20")
+	r, _ := detachedFixture(t)
+	r.StallTimeout = 150 * time.Millisecond // tighter than the spawn limit
+	r.FirstEventTimeout = 500 * time.Millisecond
+	r.KillGrace = 200 * time.Millisecond
+
+	_, err := r.Send(context.Background(), "go", "", nil, false)
+	te, ok := AsTimeout(err)
+	if !ok {
+		t.Fatalf("want TimeoutError, got %v", err)
+	}
+	if te.Phase != TimeoutSpawn {
+		t.Fatalf("phase = %q, want spawn — zero output is a hung spawn, not a stall", te.Phase)
+	}
+	if te.SawOutput {
+		t.Error("SawOutput = true for a silent spawn")
+	}
+}

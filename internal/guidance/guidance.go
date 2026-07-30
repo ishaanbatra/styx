@@ -124,8 +124,9 @@ result:
 Every object-shaped tool result also carries a "background_done" line — ` + "`DONE: t3 (codex, thread X)" + `
 — call collect` + "`" + ` — the moment a background task finishes; collect it before
 synthesizing. Same-thread and same-project edit tasks queue rather than run
-in parallel; risk=ship never backgrounds; work is lost only if this styx mcp
-session ends (reported as "orphaned").
+in parallel; risk=ship never backgrounds; background turns run detached and
+SURVIVE styx mcp restarts (a restarted server re-adopts them; finished
+results persist) — do not re-dispatch a task reported running or preserved.
 
 ## Rating outcomes
 
@@ -233,8 +234,9 @@ result:
 Every object-shaped tool result also carries a "background_done" line — ` + "`DONE: t3 (codex, thread X)" + `
 — call collect` + "`" + ` — the moment a background task finishes; collect it before
 synthesizing. Same-thread and same-project edit tasks queue rather than run
-in parallel; risk=ship never backgrounds; work is lost only if this styx mcp
-session ends (reported as "orphaned").
+in parallel; risk=ship never backgrounds; background turns run detached and
+SURVIVE styx mcp restarts (a restarted server re-adopts them; finished
+results persist) — do not re-dispatch a task reported running or preserved.
 
 ## Rating outcomes
 
@@ -330,8 +332,10 @@ task_id back immediately and can keep working. Rules of thumb:
 - Tasks on the same thread, and edit-risk tasks on the same project, queue
   rather than run in parallel — the status shows what they wait behind.
 - risk=ship never runs in background (the token handshake is interactive).
-- Background work dies if this styx mcp session ends; losses are reported
-  as "orphaned" — re-dispatch if still needed.
+- Background turns run detached and survive styx mcp restarts: a restarted
+  server re-adopts running work and recovers finished-but-uncollected
+  results. Only "orphaned" tasks (never started, or from pre-detach
+  sessions) are true losses — re-dispatch those, nothing else.
 
 ## Rating outcomes
 
@@ -427,8 +431,10 @@ task_id back immediately and can keep working. Rules of thumb:
 - Tasks on the same thread, and edit-risk tasks on the same project, queue
   rather than run in parallel — the status shows what they wait behind.
 - risk=ship never runs in background (the token handshake is interactive).
-- Background work dies if this styx mcp session ends; losses are reported
-  as "orphaned" — re-dispatch if still needed.
+- Background turns run detached and survive styx mcp restarts: a restarted
+  server re-adopts running work and recovers finished-but-uncollected
+  results. Only "orphaned" tasks (never started, or from pre-detach
+  sessions) are true losses — re-dispatch those, nothing else.
 
 ## Rating outcomes
 
@@ -569,8 +575,10 @@ task_id back immediately and can keep working. Rules of thumb:
 - Tasks on the same thread, and edit-risk tasks on the same project, queue
   rather than run in parallel — the status shows what they wait behind.
 - risk=ship never runs in background (the token handshake is interactive).
-- Background work dies if this styx mcp session ends; losses are reported
-  as "orphaned" — re-dispatch if still needed.
+- Background turns run detached and survive styx mcp restarts: a restarted
+  server re-adopts running work and recovers finished-but-uncollected
+  results. Only "orphaned" tasks (never started, or from pre-detach
+  sessions) are true losses — re-dispatch those, nothing else.
 
 ## Rating outcomes
 

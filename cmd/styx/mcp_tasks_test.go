@@ -690,14 +690,13 @@ func TestRegistryWatchDetachedKeepsRunning(t *testing.T) {
 		func(context.Context, string) (map[string]any, error) {
 			return nil, fmt.Errorf("claude: %w", agent.ErrWatchDetached)
 		})
-	waitFor(t, "detached watch settles", func() bool {
-		tk, _ := r.Get(id)
-		return tk.State != taskQueued && !tk.Finished.IsZero() || tk.State == taskRunning
-	})
-	time.Sleep(50 * time.Millisecond) // let any wrong state transition land
+	time.Sleep(150 * time.Millisecond) // let the run fn return and any wrong transition land
 	tk, _ := r.Get(id)
 	if tk.State != taskRunning {
 		t.Fatalf("state = %q, want running preserved for adoption", tk.State)
+	}
+	if !tk.Finished.IsZero() {
+		t.Fatal("a detached watch must not stamp Finished — the turn is not terminal")
 	}
 }
 
@@ -723,6 +722,10 @@ func TestAdoptPreservesReconstructibleTasks(t *testing.T) {
 		Created: now, Started: now, PID: 999999, Output: filepath.Join(dir, "r-run.out.jsonl")})
 	write(taskFile{RunID: "r-queued", ID: "t4", State: taskQueued, CLI: "claude", Thread: "d",
 		Created: now})
+	write(taskFile{RunID: "r-predetach", ID: "t5", State: taskRunning, CLI: "claude", Thread: "e",
+		Created: now, Started: now}) // pre-detach file: running but no pid
+	write(taskFile{RunID: "r-oldone", ID: "t6", State: taskDone, CLI: "claude", Thread: "f",
+		Created: now, Finished: now}) // pre-detach done: no persisted result
 
 	adopted := adoptOrphanedTaskFiles(dir, 24*time.Hour)
 	byRun := map[string]taskFile{}
@@ -746,6 +749,12 @@ func TestAdoptPreservesReconstructibleTasks(t *testing.T) {
 	}
 	if got := byRun["r-queued"].State; got != taskOrphaned {
 		t.Errorf("queued task = %q, want orphaned (it never started; nothing to recover)", got)
+	}
+	if got := byRun["r-predetach"].State; got != taskOrphaned {
+		t.Errorf("running-without-pid = %q, want orphaned (no adoption seed)", got)
+	}
+	if got := byRun["r-oldone"].State; got != taskOrphaned {
+		t.Errorf("done-without-result = %q, want orphaned (result lived in dead memory)", got)
 	}
 
 	r := newTaskRegistry(context.Background(), 4, nil)

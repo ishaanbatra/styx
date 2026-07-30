@@ -268,13 +268,7 @@ func (r *Runner) timeoutCause(wctx context.Context) *TimeoutError {
 	return nil
 }
 
-func (r *Runner) finish(res TurnResult) {
-	r.Thread.mu.Lock()
-	defer r.Thread.mu.Unlock()
-	r.Thread.ContextTokens = res.InputTokens + res.OutputTokens
-	r.Thread.Turns++
-	r.Thread.UpdatedAt = time.Now()
-}
+func (r *Runner) finish(res TurnResult) { finishTurn(r.Thread, res) }
 
 // summarize renders one event as a board activity line.
 func summarize(ev Event) string {

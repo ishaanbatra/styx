@@ -402,6 +402,11 @@ type dispatchMeta struct {
 // errors are narrated, never fail the dispatch — budget events are already
 // recorded inside Manager.Dispatch) and shapes the dispatch result map.
 func (d *conductorDeps) finishDispatch(ctx context.Context, meta dispatchMeta, res agent.TurnResult, dispatchErr error) (map[string]any, error) {
+	if errors.Is(dispatchErr, agent.ErrWatchDetached) {
+		// The turn is not terminal — the watch died with this server. No
+		// outcome row: the lifetime that sees the real end records it.
+		return nil, dispatchErr
+	}
 	durS := math.Round(time.Since(meta.Start).Seconds()*10) / 10
 	model := meta.Model
 	if model == "" {
@@ -491,16 +496,27 @@ func (d *conductorDeps) managerForProject(p project.Project) (*managed, error) {
 // normal dispatch lifecycle (board, budget outcome row, thread bookkeeping,
 // turn limits re-armed from the persisted start time). A dead pid resolves
 // immediately — to the recovered result when the output file holds one, or
-// to a died-without-result error.
+// to a died-without-result error. The project binds by the persisted STABLE
+// id, never the alias — `""` would re-resolve to whatever directory this
+// server happens to run in, attaching project A's session to project B's
+// threads. An unresolvable id refuses adoption and leaves the file
+// untouched for a correctly-homed server; any other pre-watch failure kills
+// the pid group first — a detached process must never outlive its
+// supervision unsupervised.
 func (d *conductorDeps) adoptRunningTask(tf taskFile) {
+	m, err := d.managerForID(tf.ProjectID)
+	if err != nil {
+		logStatus("task %s not adopted (%v) — it keeps running; a styx mcp that can resolve project %q will adopt it", tf.ID, err, tf.ProjectID)
+		return
+	}
 	run := func(bctx context.Context, id string) (map[string]any, error) {
-		m, err := d.managerFor(tf.Project)
-		if err != nil {
-			return nil, fmt.Errorf("adopt %s: resolve project: %w", tf.RunID, err)
+		start := tf.Started
+		if start.IsZero() {
+			start = time.Now()
 		}
 		meta := dispatchMeta{ProjectID: tf.ProjectID, Thread: tf.Thread, CLI: tf.CLI,
 			Model: tf.Model, Risk: tf.Risk, Signals: tf.Signals,
-			TaskID: id, Background: true, Start: time.Now()}
+			TaskID: id, Background: tf.Background, Start: start}
 		spec := agent.DispatchSpec{Thread: tf.Thread, CLI: tf.CLI, Model: tf.Model,
 			ReadOnly: tf.Risk == "read",
 			Detach: &agent.DetachedIO{OutputPath: tf.Output, ErrPath: tf.Stderr,
@@ -508,9 +524,38 @@ func (d *conductorDeps) adoptRunningTask(tf taskFile) {
 		d.mirrorNow()
 		res, derr := m.mgr.Dispatch(bctx, spec, nil)
 		d.mirrorNow()
+		if derr != nil && !errors.Is(derr, agent.ErrWatchDetached) {
+			if _, isTimeout := agent.AsTimeout(derr); !isTimeout && agent.PIDAlive(tf.PID) {
+				logStatus("task %s adoption failed (%v) — killing pid %d so it cannot run unsupervised", id, derr, tf.PID)
+				agent.KillDetached(tf.PID, 10*time.Second)
+			}
+		}
 		return d.finishDispatch(bctx, meta, res, derr)
 	}
 	d.reg.adoptRunning(tf, run)
+}
+
+// managerForID binds a project by its persisted stable id — the adoption
+// path's resolution, immune to what directory this server was launched in.
+func (d *conductorDeps) managerForID(projectID string) (*managed, error) {
+	if projectID == "" {
+		return nil, fmt.Errorf("no project id persisted")
+	}
+	projects, err := config.LoadProjects()
+	if err != nil {
+		return nil, fmt.Errorf("load projects: %w", err)
+	}
+	for _, p := range projects {
+		if p.ID == projectID {
+			return d.managerForProject(p)
+		}
+	}
+	// The launch-dir project may be unregistered; it still resolves when
+	// this server runs in it.
+	if p, rerr := resolveGlobalTarget(""); rerr == nil && p.ID == projectID {
+		return d.managerForProject(p)
+	}
+	return nil, fmt.Errorf("project %q not registered here", projectID)
 }
 
 // collectOne shapes one task's collect payload. Finished tasks (done, error,
@@ -557,8 +602,13 @@ func collectOne(reg *taskRegistry, tk bgTask) map[string]any {
 // 0.1s: Started−Created once running, time-since-Created while still queued.
 func queuedSeconds(tk bgTask) float64 {
 	wait := time.Since(tk.Created)
-	if !tk.Started.IsZero() {
+	switch {
+	case !tk.Started.IsZero():
 		wait = tk.Started.Sub(tk.Created)
+	case !tk.Finished.IsZero():
+		// Never ran (orphaned while queued): the wait ended when it died,
+		// not at collect time — a dead-server gap is not queue time.
+		wait = tk.Finished.Sub(tk.Created)
 	}
 	if wait < 0 {
 		wait = 0
@@ -827,7 +877,7 @@ func conductorToolsWithHeartbeatInterval(d *conductorDeps, heartbeatInterval tim
 					}
 					id, state := d.reg.Spawn(taskSpec{
 						Project: in.Project, ProjectID: m.mgr.ProjectID, Thread: thread,
-						CLI: in.CLI, Model: model, Risk: in.Risk, Signals: meta.Signals,
+						CLI: in.CLI, Model: model, Risk: in.Risk, Signals: meta.Signals, Background: true,
 					}, runFn)
 					return map[string]any{"task_id": id, "thread": thread, "cli": in.CLI, "status": state}, nil
 				}

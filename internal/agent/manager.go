@@ -75,8 +75,9 @@ type Manager struct {
 	Board        *activity.Board                                          // liveness board for /watch + heartbeat; nil ok
 	HostInfo     func(cli, workdir, sessionID string) (HostSession, bool) // host-session sensor (HostSessionFor); nil disables
 
-	wtOnce  sync.Once // lazy one-time git-worktree layout detection
-	wtRoots []string  // extra --add-dir roots for edit-risk codex dispatches
+	wtMu       sync.Mutex // guards the lazy git-layout detection below
+	wtResolved bool       // a definitive answer is cached (probe failures retry)
+	wtRoots    []string   // extra --add-dir roots for edit-risk codex dispatches
 }
 
 // limitsFor resolves one CLI's turn limits, falling back to the legacy
@@ -146,10 +147,10 @@ func (m *Manager) Dispatch(ctx context.Context, spec DispatchSpec, onEvent func(
 
 	extra := append(append([]string{}, spec.Extra...), addDirArgs(spec.ExtraRoots)...)
 	if spec.CLI == "codex" && !spec.ReadOnly {
-		// Sandbox pre-flight: a linked-worktree project's git dir lives in
-		// the main repo, outside codex's workspace-write scope — grant it or
+		// Sandbox pre-flight: a linked-worktree (or submodule) project's real
+		// git dir lives outside codex's workspace-write scope — grant it or
 		// the agent's commits silently fail.
-		extra = append(extra, addDirArgs(m.codexSandboxRoots(ctx))...)
+		extra = append(extra, addDirArgs(m.codexSandboxRoots())...)
 	}
 	msg := m.seedMessage(th, ad, spec.Message)
 	th.mu.Lock()
@@ -189,6 +190,12 @@ func (m *Manager) Dispatch(ctx context.Context, spec DispatchSpec, onEvent func(
 				res, err = run.Send(ctx, msg, spec.Model, extra, spec.ReadOnly)
 			}
 		}
+	}
+	if errors.Is(err, ErrWatchDetached) {
+		// The turn is still running — only this watch died. No budget event,
+		// no board Done (the entry stays live for the mirror), no save churn:
+		// the lifetime that observes the real end does the bookkeeping.
+		return TurnResult{}, err
 	}
 	if err == nil {
 		m.senseHost(spec.CLI, th, &res)
