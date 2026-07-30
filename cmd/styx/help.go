@@ -21,9 +21,9 @@ VERBS
   resume [sessionID]        Resume a conductor host session (most recent for
                              the cwd if no ID),
                              rewiring the styx toolbelt + guidance
-  repl [repo...]            Open the classic v0.2 REPL, kept until the
-                             conductor reaches parity
-  styx "<anything>"         One brain-routed turn, then exit
+  chat [repo]               Host-sticky chat: one persistent claude/codex
+                             session driven headlessly; /switch, invisible
+                             context handoff, denials surfaced
   research <query>          Gemini draft + Codex critique -> brief
   debug <bug>               ultraFerdDebug: agy sweep + independent Codex/Claude
                              review -> diagnosis report (no code edits)
@@ -76,8 +76,8 @@ VERBS
   help                      Show this menu
   version                   Print the styx version
 
-REPL
-  Slash commands: /status /budget /threads /why /audit /quit
+CHAT
+  Slash commands: /switch /budget /handoff /threads /rc /quit
 
 CONFIG
   ~/.config/styx/routing.toml      routes (you edit)

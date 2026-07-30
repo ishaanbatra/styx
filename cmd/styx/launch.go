@@ -23,8 +23,8 @@ import (
 )
 
 // cmdLaunch is the conductor front door: `styx` / `styx <repos...>`. The
-// first repo (if any) resolves the focus project exactly like the classic
-// REPL's newREPLSession; extra repos are both added to the conductor host
+// first repo (if any) resolves the focus project by registry alias; extra
+// repos are both added to the conductor host
 // session directly (the launcher passes --add-dir per repo) and noted in
 // the guidance so the brain also passes them as the MCP dispatch tool's
 // extra_roots, giving dispatched agent threads the same access.
@@ -210,7 +210,7 @@ func ensureInteractiveTTY() error {
 	return fmt.Errorf("the conductor needs an interactive terminal (stdin is not a TTY); use a verb like `styx research` or `styx \"<task>\"` for scripted runs")
 }
 
-// resolveLaunchTarget mirrors newREPLSession's seed resolution (repl.go): an
+// resolveLaunchTarget: an
 // explicit first repo resolves by alias; with none given, fall back to the
 // global --project/--dir/cwd resolution so bare `styx` still targets the
 // current directory's repo rather than erroring on an empty spec.

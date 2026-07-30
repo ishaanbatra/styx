@@ -105,13 +105,11 @@ fallback.
 
 | Verb | What it does |
 |---|---|
-| `styx` | Launch the configured Claude Code or Codex conductor with the styx MCP toolbelt — from any directory, git repo or not (`repl` opens the classic v0.2 REPL) |
+| `styx` | Launch the configured Claude Code or Codex conductor with the styx MCP toolbelt — from any directory, git repo or not |
 | `styx <repo...>` | Launch the conductor bound to one or more named repos (first is focus) |
 | `styx launch [repo...]` | Same as the two rows above, explicit verb form |
 | `styx resume [sessionID]` | Relaunch the configured conductor and rewire the styx toolbelt/guidance: Claude uses `--continue` / `--resume <id>`; Codex uses `resume --last` / `resume <id>` |
 | `styx chat [repo]` | Host-sticky chat: talk to styx, one persistent claude/codex session runs underneath via headless resumes — invisible handoff at the context threshold, `/switch` moves hosts with state, denials always surfaced |
-| `styx repl [repo...]` | Open the classic v0.2 REPL, kept until the conductor reaches parity |
-| `styx "<anything>"` | Run one brain-routed turn, then exit |
 
 `styx`/`styx launch` starts `[conductor] host` (default `claude`, overridable
 for one launch with `--host`). Claude Code receives a styx-owned MCP config and
@@ -122,11 +120,6 @@ with stdio passthrough. Extra repos are added directly with `--add-dir` and
 noted in guidance so the brain also passes them as the `dispatch` tool's
 `extra_roots`. Claude Code enforces non-`off` `route_gate` modes with hooks;
 Codex currently degrades to guidance-only routing and narrates that limitation.
-
-Within a multi-repo classic-REPL session, `/repos` lists all bound repos
-(focus-marked), `/focus <name>` switches to a different bound repo (binding it
-lazily if not yet open), and naming a repo mid-conversation binds it without
-restarting the session.
 
 ### Deep research + planning
 
@@ -189,7 +182,7 @@ fallback instead of using local prose.
 | `context show` | Print rendered `.claude/context.md` for the current project |
 | `runs ls` | List pipeline runs for the current project |
 | `runs show <run-id>` | Show JSON state of a specific run |
-| `styx watch [repo]` | Live dispatch board — per-agent heartbeat, stall flags, and honest terminal states (`✓ done` / `✗ failed` / `⏱ timeout`), refreshed from a running session or `styx mcp`, in a second terminal. Defaults to the current-directory project; an explicit `repo` resolves by registered name/prefix/path the same way `styx repl [repo]` does, so `styx watch otherRepo` follows a `styx repl otherRepo` session launched from anywhere |
+| `styx watch [repo]` | Live dispatch board — per-agent heartbeat, stall flags, and honest terminal states (`✓ done` / `✗ failed` / `⏱ timeout`), refreshed from a running session or `styx mcp`, in a second terminal. Defaults to the current-directory project; an explicit `repo` resolves by registered name/prefix/path the same way `styx chat [repo]` does, so `styx watch otherRepo` follows a session launched from anywhere |
 
 Knowledge graphs write artifacts into each repo's working tree (`graphify-out/`); recommend adding `graphify-out/` to each repository's `.gitignore` or your global git excludes.
 

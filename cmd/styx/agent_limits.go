@@ -1,6 +1,6 @@
 package main
 
-// Agent-turn limit resolution shared by the MCP conductor and the REPL.
+// Agent-turn limit resolution shared by the MCP conductor and chat.
 // Philosophy (see internal/agent.Runner): liveness watchdogs — first-event
 // and no-output stall — are the primary hang detectors; the wall clock is a
 // generous backstop so slow-but-healthy implementation dispatches are never

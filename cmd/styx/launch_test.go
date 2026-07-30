@@ -57,7 +57,7 @@ func setupDispatchEnv(t *testing.T) (projectName string) {
 // slice `repos[1:]` unconditionally to find "extra repos", which panics
 // ("slice bounds out of range [1:0]") whenever repos is empty — exactly the
 // bare-`styx` case main.go calls (cmdLaunch(a) with zero args). It must
-// instead resolve the focus project via cwd (like newREPLSession does) and
+// instead resolve the focus project via cwd and
 // launch cleanly with no extra repos.
 func TestCmdLaunchNoReposDoesNotPanic(t *testing.T) {
 	setupDispatchEnv(t)
@@ -201,32 +201,6 @@ func TestDispatchResumeNoSessionID(t *testing.T) {
 	}
 	if !strings.Contains(joined, "--mcp-config") || !strings.Contains(joined, "--append-system-prompt") {
 		t.Fatalf("resume must keep the styx toolbelt flags, got %v", args)
-	}
-}
-
-// TestDispatchReplVerbRoutesToClassicREPL proves `styx repl <repo>` still
-// reaches cmdREPL, not cmdLaunch: it must NOT invoke the claude host binary.
-// Stdin is redirected to an already-closed pipe so the REPL's first
-// ReadString hits EOF immediately and the session exits cleanly instead of
-// blocking on real terminal input.
-func TestDispatchReplVerbRoutesToClassicREPL(t *testing.T) {
-	name := setupDispatchEnv(t)
-	argsFile := fakeClaudeOnPath(t)
-
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	w.Close()
-	oldStdin := os.Stdin
-	os.Stdin = r
-	defer func() { os.Stdin = oldStdin }()
-
-	if err := dispatch("repl", []string{name}); err != nil {
-		t.Fatalf("dispatch(repl): %v", err)
-	}
-	if _, err := os.Stat(argsFile); err == nil {
-		t.Fatalf("repl verb must not invoke the claude host binary")
 	}
 }
 

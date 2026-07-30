@@ -1,8 +1,8 @@
 package main
 
 // Welcome-dashboard data gathering (internal/banner renders it), shared by
-// both interactive front doors: the conductor launch (`styx`, launch.go) and
-// the classic REPL (`styx repl`). Everything here is cheap and local:
+// the interactive front doors: the conductor launch (`styx`, launch.go) and
+// the chat surface (`styx chat`). Everything here is cheap and local:
 // binaries on PATH, the routing table, thread stores read from disk, and
 // .git/HEAD read directly — no subprocesses, no network, so the banner never
 // slows launch.
@@ -54,20 +54,6 @@ func dashboardInfo(tiers map[string]string, brainModel, projPath string) banner.
 	return info
 }
 
-// bannerInfo assembles the live dashboard data for a classic REPL session.
-func (s *replSession) bannerInfo() banner.Info {
-	info := dashboardInfo(s.tiers, s.brainModel, s.proj().Path)
-	info.Commands = []banner.Command{
-		{Name: "research", Desc: "converged research brief"},
-		{Name: "auto", Desc: "full 7-stage pipeline"},
-		{Name: "/watch", Desc: "live agent board"},
-		{Name: "/budget", Desc: "channel usage windows"},
-		{Name: "/why", Desc: "last routing decision"},
-	}
-	info.Recent = s.recentThreads(3)
-	return info
-}
-
 // launchBannerInfo assembles the dashboard for the conductor launch: the
 // command card shows the MCP toolbelt the host session drives, and recent
 // threads are read from each bound project's store on disk (no Manager —
@@ -99,15 +85,6 @@ func storedThreadAges(projs []project.Project, n int) []banner.Session {
 			continue
 		}
 		ages = append(ages, ts.Ages()...)
-	}
-	return newestSessions(ages, n)
-}
-
-// recentThreads lists the newest threads across every bound project.
-func (s *replSession) recentThreads(n int) []banner.Session {
-	var ages []agent.ThreadAge
-	for _, bp := range s.bound {
-		ages = append(ages, bp.mgr.Threads.Ages()...)
 	}
 	return newestSessions(ages, n)
 }

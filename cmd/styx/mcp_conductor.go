@@ -39,7 +39,7 @@ import (
 	"github.com/ishaanbatra/styx/internal/target"
 )
 
-// managed is one project's dispatch bundle (mirrors replSession.bind).
+// managed is one project's dispatch bundle.
 type managed struct {
 	mgr *agent.Manager
 	mem *memory.Store
@@ -110,7 +110,7 @@ func newConductorDeps(a *app, rootCtx context.Context) *conductorDeps {
 	// The ollama watcher summarizes cross-agent liveness into the board note,
 	// which the piggyback bg line and thread_status surface. Off the server's
 	// root context (dies with the server — no daemons); best-effort like the
-	// REPL's, gated on Task 5's ollama_enabled upgrade flag.
+	// classic REPL's was, gated on Task 5's ollama_enabled upgrade flag.
 	if a.routing.Watch.OllamaEnabled {
 		w := &activity.Watcher{
 			BaseURL:   a.routing.Ollama.Host,
@@ -138,7 +138,7 @@ func (d *conductorDeps) mirrorNow() {
 
 // removeMirror deletes the disk mirror file on server shutdown so a later
 // `styx watch` shows the "no live activity" nudge instead of this session's
-// stale final frame (mirrors the REPL's identical cleanup step in repl.go).
+// stale final frame (the classic REPL had the identical cleanup step).
 // A missing file is not an error; any other removal failure is narrated,
 // never fatal — shutdown must still complete.
 func (d *conductorDeps) removeMirror() {
@@ -1042,12 +1042,12 @@ func conductorToolsWithHeartbeatInterval(d *conductorDeps, heartbeatInterval tim
 					stopHeartbeat := startPipelineHeartbeat(ctx, progressWriter, in.Pipeline, heartbeatInterval)
 					defer stopHeartbeat()
 				}
-				switch in.Pipeline { // same calls as the REPL pipelines map (repl.go:625)
+				switch in.Pipeline { // the pipeline entries the classic REPL used to wire
 				case "research":
 					if err := cmdResearch(ctx, d.a, prog, []string{in.Arg}); err != nil {
 						return nil, fmt.Errorf("pipeline research: %w", err)
 					}
-					// Mirror the REPL's research entry: index the newest brief
+					// Index the newest brief
 					// into project memory for recall. Best-effort like
 					// indexNewestBrief itself — failures are narrated on
 					// stderr, never fail the already-completed research.
@@ -1078,7 +1078,7 @@ func conductorToolsWithHeartbeatInterval(d *conductorDeps, heartbeatInterval tim
 						return nil, fmt.Errorf("pipeline review: %w", err)
 					}
 				case "intel":
-					// Mirror the REPL's intel entry (cmdIntel with the focused
+					// Run cmdIntel (with the focused
 					// project's name): the MCP server's "current" project is
 					// its cwd project — the launcher starts `styx mcp` in the
 					// project dir — resolved via resolveGlobalTarget exactly

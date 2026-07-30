@@ -26,6 +26,14 @@ import (
 	"github.com/ishaanbatra/styx/internal/shipgate"
 )
 
+// replEmbedder is a fixed-vector embedding stub (formerly shared with the
+// deleted classic-REPL tests).
+type replEmbedder struct{}
+
+func (replEmbedder) Embed(context.Context, string) ([]float32, error) {
+	return []float32{1, 0, 0}, nil
+}
+
 // callTool is a test helper: find tool by name in conductorTools and invoke.
 func callTool(t *testing.T, d *conductorDeps, name string, args any) (map[string]any, error) {
 	t.Helper()
