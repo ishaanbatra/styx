@@ -345,6 +345,8 @@ func dispatch(verb string, args []string) error {
 		return cmdShip(context.Background(), a, args)
 	case "grunt", "think", "explain", "summarize", "critique":
 		return cmdOneShot(a, verb, args)
+	case "chat": // host-sticky chat surface (Architecture A, internal/chat)
+		return cmdChat(a, args...)
 	case "repl": // classic v0.2 REPL, kept until the conductor reaches parity
 		return cmdREPL(a, args...)
 	case "launch":

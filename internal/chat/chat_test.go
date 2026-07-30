@@ -20,6 +20,19 @@ func fakeBin(t *testing.T) string {
 	return p
 }
 
+// fakeAdapterFor builds fakeagent-backed adapters per host, so a switched
+// conversation keeps working against the fixture.
+func fakeAdapterFor(t *testing.T) func(host string) agent.Adapter {
+	t.Helper()
+	bin := fakeBin(t)
+	return func(host string) agent.Adapter {
+		if host == "codex" {
+			return &agent.CodexAdapter{BinPath: bin}
+		}
+		return &agent.ClaudeAdapter{BinPath: bin}
+	}
+}
+
 func testStore(t *testing.T) *agent.ThreadStore {
 	t.Helper()
 	ts, err := agent.LoadThreadsFrom(filepath.Join(t.TempDir(), "threads.json"))
@@ -52,7 +65,7 @@ func TestHostStickiness(t *testing.T) {
 	store.Get("chat", "codex") // an earlier conversation ran on codex
 
 	c := newTestConv(t, Options{Store: store, Host: "claude",
-		Adapter: &agent.CodexAdapter{BinPath: fakeBin(t)}})
+		AdapterFor: fakeAdapterFor(t)})
 	if c.Host() != "codex" {
 		t.Errorf("Host() = %q, want the existing thread's codex", c.Host())
 	}
@@ -70,7 +83,7 @@ func TestTurnClaudeStreamsAndPersists(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := newTestConv(t, Options{Store: store, Host: "claude",
-		Adapter: &agent.ClaudeAdapter{BinPath: fakeBin(t)}, Timeout: 10 * time.Second})
+		AdapterFor: fakeAdapterFor(t), Timeout: 10 * time.Second})
 
 	var events []agent.Event
 	res, err := c.Turn(context.Background(), "hi", func(e agent.Event) { events = append(events, e) })
@@ -102,7 +115,7 @@ func TestTurnClaudeStreamsAndPersists(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c2 := newTestConv(t, Options{Store: reloaded, Adapter: &agent.ClaudeAdapter{BinPath: fakeBin(t)},
+	c2 := newTestConv(t, Options{Store: reloaded, AdapterFor: fakeAdapterFor(t),
 		Timeout: 10 * time.Second})
 	if c2.SessionID() != "sid-chat-1" {
 		t.Errorf("reloaded SessionID = %q", c2.SessionID())
@@ -127,7 +140,7 @@ func TestTurnCodexSkipsGitRepoCheck(t *testing.T) {
 	t.Setenv("FAKEAGENT_ARGS_LOG", argsLog)
 
 	c := newTestConv(t, Options{Store: testStore(t), Host: "codex",
-		Adapter: &agent.CodexAdapter{BinPath: fakeBin(t)}, Timeout: 10 * time.Second})
+		AdapterFor: fakeAdapterFor(t), Timeout: 10 * time.Second})
 	res, err := c.Turn(context.Background(), "hi", nil)
 	if err != nil {
 		t.Fatalf("Turn: %v", err)
@@ -152,7 +165,7 @@ func TestTurnSurfacesDenials(t *testing.T) {
 	t.Setenv("FAKEAGENT_DENY_TOOL", "Bash")
 
 	c := newTestConv(t, Options{Store: testStore(t), Host: "claude",
-		Adapter: &agent.ClaudeAdapter{BinPath: fakeBin(t)}, Timeout: 10 * time.Second})
+		AdapterFor: fakeAdapterFor(t), Timeout: 10 * time.Second})
 	res, err := c.Turn(context.Background(), "hi", nil)
 	if err != nil {
 		t.Fatalf("Turn: %v", err)

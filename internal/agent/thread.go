@@ -67,6 +67,20 @@ func (t *Thread) Snapshot() ThreadState {
 func (t *Thread) Reseed(summary string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.reseedLocked(summary)
+}
+
+// SwitchCLI re-homes the thread to a different CLI (chat's explicit host
+// switch): the old host's session is retired exactly like Reseed, and the
+// summary seeds the first turn on the new host.
+func (t *Thread) SwitchCLI(cli, summary string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.CLI = cli
+	t.reseedLocked(summary)
+}
+
+func (t *Thread) reseedLocked(summary string) {
 	t.LastDistillation = summary
 	t.SessionID = ""
 	t.ContextTokens = 0

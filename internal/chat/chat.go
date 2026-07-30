@@ -29,8 +29,10 @@ type Options struct {
 	Model      string             // "" = the host CLI's own default
 	Timeout    time.Duration      // per-turn wall-clock backstop; 0 = none
 	Stall      time.Duration      // per-turn no-output kill; 0 = disabled
-	Adapter    agent.Adapter      // override for tests; nil = production adapter for the host
-	HandoffPct float64            // context fill that triggers handoff; 0 = DefaultHandoffPct
+	// AdapterFor overrides adapter construction for tests; nil = the
+	// production adapter for each host.
+	AdapterFor func(host string) agent.Adapter
+	HandoffPct float64 // context fill that triggers handoff; 0 = DefaultHandoffPct
 	// HostInfo senses the live session's real context fill from the host
 	// CLI's on-disk records; nil = agent.HostSessionFor (tests stub it).
 	HostInfo func(cli, workdir, sessionID string) (agent.HostSession, bool)
@@ -77,16 +79,20 @@ func New(opts Options) (*Conversation, error) {
 	if err := validHost(host); err != nil {
 		return nil, fmt.Errorf("existing thread %q: %w", opts.ThreadName, err)
 	}
-	c.adapter = opts.Adapter
-	if c.adapter == nil {
-		switch host {
-		case "claude":
-			c.adapter = agent.NewClaudeAdapter()
-		case "codex":
-			c.adapter = agent.NewCodexAdapter()
-		}
-	}
+	c.adapter = c.adapterFor(host)
 	return c, nil
+}
+
+// adapterFor builds the adapter driving one host (Options.AdapterFor in
+// tests, the production adapters otherwise). Callers validate host first.
+func (c *Conversation) adapterFor(host string) agent.Adapter {
+	if c.opts.AdapterFor != nil {
+		return c.opts.AdapterFor(host)
+	}
+	if host == "codex" {
+		return agent.NewCodexAdapter()
+	}
+	return agent.NewClaudeAdapter()
 }
 
 func validHost(host string) error {

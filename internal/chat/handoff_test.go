@@ -35,7 +35,7 @@ func TestNeedsHandoff(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Setenv("FAKEAGENT_SESSION", "sid-h")
 			c := newTestConv(t, Options{Store: testStore(t), Host: "claude",
-				Adapter:    &agent.ClaudeAdapter{BinPath: fakeBin(t)},
+				AdapterFor: fakeAdapterFor(t),
 				HandoffPct: tt.threshold, HostInfo: hotSession(tt.fillPct),
 				Timeout: 10 * time.Second})
 			if _, err := c.Turn(context.Background(), "hi", nil); err != nil {
@@ -58,8 +58,8 @@ func TestHandoffClaudeContinuity(t *testing.T) {
 	t.Setenv("FAKEAGENT_ARGS_LOG", argsLog)
 
 	c := newTestConv(t, Options{Store: testStore(t), Host: "claude",
-		Adapter:  &agent.ClaudeAdapter{BinPath: fakeBin(t)},
-		HostInfo: hotSession(90), Timeout: 10 * time.Second})
+		AdapterFor: fakeAdapterFor(t),
+		HostInfo:   hotSession(90), Timeout: 10 * time.Second})
 	if _, err := c.Turn(context.Background(), "hi", nil); err != nil {
 		t.Fatalf("Turn: %v", err)
 	}
@@ -138,8 +138,8 @@ func TestHandoffCodexLocalRender(t *testing.T) {
 
 	var sawTranscript string
 	c := newTestConv(t, Options{Store: testStore(t), Host: "codex",
-		Adapter:  &agent.CodexAdapter{BinPath: fakeBin(t)},
-		HostInfo: hotSession(85), CodexSessionsDir: sessions,
+		AdapterFor: fakeAdapterFor(t),
+		HostInfo:   hotSession(85), CodexSessionsDir: sessions,
 		Summarize: func(ctx context.Context, text string) (string, error) {
 			sawTranscript = text
 			return "codex summary", nil
@@ -171,8 +171,8 @@ func TestHandoffCodexFallsBackToAppendedTurn(t *testing.T) {
 	t.Setenv("FAKEAGENT_TEXT", "appended summary")
 
 	c := newTestConv(t, Options{Store: testStore(t), Host: "codex",
-		Adapter:  &agent.CodexAdapter{BinPath: fakeBin(t)},
-		HostInfo: hotSession(85), Timeout: 10 * time.Second}) // no Summarize
+		AdapterFor: fakeAdapterFor(t),
+		HostInfo:   hotSession(85), Timeout: 10 * time.Second}) // no Summarize
 	if _, err := c.Turn(context.Background(), "hi", nil); err != nil {
 		t.Fatalf("Turn: %v", err)
 	}
@@ -185,9 +185,49 @@ func TestHandoffCodexFallsBackToAppendedTurn(t *testing.T) {
 	}
 }
 
+// TestSwitchCarriesStateToNewHost: /switch extracts a summary from the old
+// host and the first turn on the new host seeds from it.
+func TestSwitchCarriesStateToNewHost(t *testing.T) {
+	t.Setenv("FAKEAGENT_SESSION", "sid-claude")
+	t.Setenv("FAKEAGENT_FORK_TEXT", "carried state")
+	argsLog := filepath.Join(t.TempDir(), "args.log")
+	t.Setenv("FAKEAGENT_ARGS_LOG", argsLog)
+
+	c := newTestConv(t, Options{Store: testStore(t), Host: "claude",
+		AdapterFor: fakeAdapterFor(t), Timeout: 10 * time.Second})
+	if _, err := c.Turn(context.Background(), "hi", nil); err != nil {
+		t.Fatalf("Turn: %v", err)
+	}
+	if err := c.Switch(context.Background(), "claude"); err == nil {
+		t.Error("want error switching to the current host")
+	}
+	if err := c.Switch(context.Background(), "codex"); err != nil {
+		t.Fatalf("Switch: %v", err)
+	}
+	if c.Host() != "codex" || c.SessionID() != "" {
+		t.Errorf("post-switch host=%q sid=%q", c.Host(), c.SessionID())
+	}
+
+	t.Setenv("FAKEAGENT_PROTO", "codex")
+	t.Setenv("FAKEAGENT_SESSION", "tid-new")
+	if _, err := c.Turn(context.Background(), "keep going", nil); err != nil {
+		t.Fatalf("post-switch Turn: %v", err)
+	}
+	if c.SessionID() != "tid-new" {
+		t.Errorf("SessionID = %q, want tid-new", c.SessionID())
+	}
+	args, err := os.ReadFile(argsLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(args), "Handoff from the previous session of this conversation:\ncarried state") {
+		t.Errorf("codex turn not seeded with the claude summary: %q", args)
+	}
+}
+
 func TestHandoffWithoutSessionErrors(t *testing.T) {
 	c := newTestConv(t, Options{Store: testStore(t), Host: "claude",
-		Adapter: &agent.ClaudeAdapter{BinPath: fakeBin(t)}})
+		AdapterFor: fakeAdapterFor(t)})
 	if err := c.Handoff(context.Background()); err == nil {
 		t.Error("want error handing off with no live session")
 	}

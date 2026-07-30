@@ -57,8 +57,8 @@ func TestContextPct(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Setenv("FAKEAGENT_SESSION", "sid-pct")
 			c := newTestConv(t, Options{Store: testStore(t), Host: "claude",
-				Adapter:  &agent.ClaudeAdapter{BinPath: fakeBin(t)},
-				HostInfo: tt.hostInfo, Timeout: 10 * time.Second})
+				AdapterFor: fakeAdapterFor(t),
+				HostInfo:   tt.hostInfo, Timeout: 10 * time.Second})
 			if tt.turnRun {
 				if _, err := c.Turn(context.Background(), "hi", nil); err != nil {
 					t.Fatalf("Turn: %v", err)

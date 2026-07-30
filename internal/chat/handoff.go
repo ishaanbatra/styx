@@ -76,6 +76,41 @@ func (c *Conversation) Handoff(ctx context.Context) error {
 	return nil
 }
 
+// Switch moves the conversation to a different host — the ONLY way a chat
+// changes hosts (routing and budget signals never do). The live session's
+// state travels: a summary is extracted from the old host (same paths as
+// Handoff) and seeds the first turn on the new one.
+func (c *Conversation) Switch(ctx context.Context, host string) error {
+	if err := validHost(host); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	st := c.thread.Snapshot()
+	if st.CLI == host {
+		return fmt.Errorf("chat: already on %s", host)
+	}
+	summary := st.LastDistillation // a never-started session keeps its seed
+	if st.SessionID != "" {
+		var err error
+		switch st.CLI {
+		case "claude":
+			summary, err = c.claudeForkSummary(ctx, st.SessionID)
+		case "codex":
+			summary, err = c.codexSummary(ctx)
+		}
+		if err != nil {
+			return fmt.Errorf("extract switch summary: %w", err)
+		}
+	}
+	c.thread.SwitchCLI(host, summary)
+	c.adapter = c.adapterFor(host)
+	if err := c.opts.Store.Save(); err != nil {
+		return fmt.Errorf("save switch state: %w", err)
+	}
+	return nil
+}
+
 // claudeForkSummary asks a throwaway fork of the live session for the
 // handoff summary: `claude -p --resume <sid> --fork-session` is verified to
 // leave the original transcript byte-identical while the fork inherits full

@@ -109,6 +109,7 @@ fallback.
 | `styx <repo...>` | Launch the conductor bound to one or more named repos (first is focus) |
 | `styx launch [repo...]` | Same as the two rows above, explicit verb form |
 | `styx resume [sessionID]` | Relaunch the configured conductor and rewire the styx toolbelt/guidance: Claude uses `--continue` / `--resume <id>`; Codex uses `resume --last` / `resume <id>` |
+| `styx chat [repo]` | Host-sticky chat: talk to styx, one persistent claude/codex session runs underneath via headless resumes — invisible handoff at the context threshold, `/switch` moves hosts with state, denials always surfaced |
 | `styx repl [repo...]` | Open the classic v0.2 REPL, kept until the conductor reaches parity |
 | `styx "<anything>"` | Run one brain-routed turn, then exit |
 

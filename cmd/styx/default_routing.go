@@ -212,6 +212,15 @@ opus   = "opus"
 sonnet = "sonnet"
 haiku  = "haiku"
 
+# ── Chat (styx chat — host-sticky conversation surface) ──
+[chat]
+# host CLI for new conversations: claude | codex ("" = [conductor] host)
+host = ""
+# context %% that triggers an invisible handoff to a fresh session (0 = 80)
+handoff_threshold_pct = 80
+# /rc remote-control relay (leave off until the phone attachment test passes)
+rc_enabled = false
+
 # ── Conductor (frontier-brain launcher + MCP toolbelt) ──
 [conductor]
 # interactive host CLI: claude | codex

@@ -5,7 +5,7 @@ owns:
   - "testdata/**"
   - "eval/**"
   - "e2e/**"
-last_verified: 2026-07-30 # internal/chat chat core (Architecture A turns over agent.Runner); Event/TurnResult.Denials; Thread.Snapshot
+last_verified: 2026-07-30 # styx chat verb (cmd/styx/chat.go over internal/chat): TUI frontend, /switch, flagged /rc relay, [chat] config
 ---
 
 # Styx Architecture
@@ -85,7 +85,8 @@ Shared pieces:
   `resolveTarget` / `resolveProjectArg` split and removes the silent cwd
   fallback for failed explicit targets. `seedMessageLimits` applies
   routing.toml message caps (with built-in fallbacks) to the budget tracker.
-  The verb switch has explicit `repl` (→ `cmdREPL`, the classic v0.2 loop),
+  The verb switch has explicit `chat` (→ `cmdChat`, the host-sticky chat
+  surface over `internal/chat`), `repl` (→ `cmdREPL`, the classic v0.2 loop),
   `launch` (→ `cmdLaunch`), and `resume` (→ `cmdResume`, first positional arg
   as the optional session ID) cases. When no verb matches and every positional
   token resolves to a registered project (`allReposResolve`), the dispatcher
@@ -197,6 +198,27 @@ Shared pieces:
   launcher's `recallRoutingPrefs` reads for guidance injection. Unknown
   flags and a missing/non-numeric `--forget` id error immediately, naming
   the bad flag/id.
+- `chat.go` — `cmdChat(a, args...)`, the `styx chat` terminal frontend over
+  `internal/chat` (all engine behavior lives in the library; this file only
+  renders). Resolves its project like the launch path — explicit alias, then
+  cwd, then (like the conductor) a plain non-git directory, whose thread
+  store keys by a path slug (`chatStoreKey`; registered projects use their
+  ID). Host precedence: `[chat] host` → `[conductor] host` → claude. Prints
+  the welcome dashboard (chat command card) on a TTY, then a
+  `chat›` loop: styx commands `/switch <host>` (state carried via summary),
+  `/handoff` (forced), `/budget` (reuses `cmdBudget`), `/threads`
+  (host/session/context line), `/rc` (gated on `[chat] rc_enabled`;
+  promotes via `chat.RCRelay`, re-checks the threshold after the phone
+  drove), `/quit`. Host slash handling per the mapping-table design:
+  `hostOnlyCommands` maps interactive-only builtins to actionable notices
+  (`/compact` maps to styx's own handoff — the empty-notice sentinel,
+  test-pinned); unknown slash commands pass through as prompt text (custom
+  commands work headlessly, verified). Every turn streams via
+  `printChatEvent` (text + `· tool: target` lines; the result line prints
+  nothing — both hosts already streamed the final text), then narrates
+  `TurnResult.Denials` and runs the invisible threshold handoff with its
+  one-line notice. Ctrl-C cancels the in-flight action, not the chat
+  (`runInterruptible`).
 - `repl.go` — the conversational frontend and session core, now reached via
   `styx repl` rather than bare `styx`. `cmdREPL` runs the persistent loop with
   `/status`, `/budget`, `/threads`, `/watch`, `/why`,
@@ -1086,6 +1108,22 @@ both verified against the hosts' own meters), the thread's runner meter is
 the fallback when records are unreadable, and the adapter's window fills a
 missing denominator. No PTY anywhere — polling files is the verified
 design. `Options.HostInfo` stubs the sensor in tests.
+
+`Switch` (handoff.go) is the ONLY way a conversation changes hosts —
+routing and budget signals never move a chat. It extracts a summary from
+the live session (same per-host paths as Handoff), then
+`Thread.SwitchCLI` re-homes the thread and the first turn on the new host
+seeds from the carried summary. `RCRelay` (rc.go, gated behind `[chat]
+rc_enabled`) promotes the live claude session to a Remote Control server —
+`claude remote-control --session-id <sid> --name styx-chat`, Remote
+Control's own resume surface (combining `--remote-control` with `--resume`
+is not a documented path) — as a visible foreground child holding the
+conversation's single-owner lock, so no turn interleaves with the phone's.
+GATED WORK: whether a headless-built session shows history on the phone is
+the one unverified assumption (manual phone test 2); the flag default
+stays off until it passes. Config: `[chat]` in routing.toml
+(`ChatConfig`: `host` defaulting to `[conductor] host`,
+`handoff_threshold_pct` defaulting to the package's 80, `rc_enabled`).
 
 Handoff (handoff.go): `NeedsHandoff` compares `ContextPct` against
 `Options.HandoffPct` (default 80% — safely below both hosts' own
