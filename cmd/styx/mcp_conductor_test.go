@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/ishaanbatra/styx/internal/activity"
+	"github.com/ishaanbatra/styx/internal/agent"
 	"github.com/ishaanbatra/styx/internal/attribution"
 	"github.com/ishaanbatra/styx/internal/budget"
 	"github.com/ishaanbatra/styx/internal/channel"
@@ -24,6 +25,14 @@ import (
 	"github.com/ishaanbatra/styx/internal/router"
 	"github.com/ishaanbatra/styx/internal/shipgate"
 )
+
+// replEmbedder is a fixed-vector embedding stub (formerly shared with the
+// deleted classic-REPL tests).
+type replEmbedder struct{}
+
+func (replEmbedder) Embed(context.Context, string) ([]float32, error) {
+	return []float32{1, 0, 0}, nil
+}
 
 // callTool is a test helper: find tool by name in conductorTools and invoke.
 func callTool(t *testing.T, d *conductorDeps, name string, args any) (map[string]any, error) {
@@ -1305,7 +1314,7 @@ func TestPulseKeepsMirrorFreshAndFlushesFinal(t *testing.T) {
 		return err == nil && len(states) == 1 && !states[0].Done && states[0].Last == "reading files"
 	})
 
-	board.Done("p1/claude", 3*time.Second)
+	board.Done("p1/claude", 3*time.Second, activity.OutcomeOK)
 	waitFor(t, "final flush shows done", func() bool {
 		states, _, err := activity.ReadMirror(path)
 		return err == nil && len(states) == 1 && states[0].Done
@@ -1454,5 +1463,321 @@ func TestDispatchParallelPerTaskFailures(t *testing.T) {
 	// Bad args (no tasks) IS a whole-call error.
 	if _, err := callTool(t, d, "dispatch_parallel", map[string]any{"tasks": []map[string]any{}}); err == nil {
 		t.Fatal("empty tasks must be a call error")
+	}
+}
+
+// TestAgentDispatchSpecCarriesLimits: the MCP timeout_minutes/stall_minutes
+// args must reach the DispatchSpec for BOTH dispatch paths (single and
+// parallel share this constructor — the parallel path silently dropped the
+// override before it existed).
+func TestAgentDispatchSpecCarriesLimits(t *testing.T) {
+	in := dispatchArgs{CLI: "claude", Message: "go", Risk: "edit",
+		TimeoutMinutes: 90, StallMinutes: 5}
+	spec := agentDispatchSpec(in, "m")
+	if spec.Timeout != 90*time.Minute {
+		t.Errorf("Timeout = %v, want 90m", spec.Timeout)
+	}
+	if spec.Stall != 5*time.Minute {
+		t.Errorf("Stall = %v, want 5m", spec.Stall)
+	}
+	if spec.Model != "m" || spec.CLI != "claude" {
+		t.Errorf("spec = %+v, want model/cli carried", spec)
+	}
+
+	in = dispatchArgs{CLI: "codex", Message: "go", Risk: "read", StallMinutes: -1}
+	spec = agentDispatchSpec(in, "m")
+	if spec.Stall >= 0 {
+		t.Errorf("Stall = %v, want negative (disabled for this dispatch)", spec.Stall)
+	}
+	if spec.Timeout != 0 {
+		t.Errorf("Timeout = %v, want 0 (manager default)", spec.Timeout)
+	}
+	if !spec.ReadOnly {
+		t.Error("read risk must map to ReadOnly")
+	}
+}
+
+// TestOneShotRejectsAgentLimitArgs: ollama/mlx one-shots have no agent turn,
+// so a timeout_minutes/stall_minutes arg would be silently ignored — the
+// conductor cannot observe an ignored argument, so reject it loudly (same
+// contract as background+one-shot).
+func TestOneShotRejectsAgentLimitArgs(t *testing.T) {
+	if err := checkOneShotArgs(dispatchArgs{CLI: "ollama", TimeoutMinutes: 5}); err == nil {
+		t.Error("one-shot with timeout_minutes must error")
+	}
+	if err := checkOneShotArgs(dispatchArgs{CLI: "mlx", StallMinutes: 3}); err == nil {
+		t.Error("one-shot with stall_minutes must error")
+	}
+	if err := checkOneShotArgs(dispatchArgs{CLI: "ollama"}); err != nil {
+		t.Errorf("plain one-shot must pass, got %v", err)
+	}
+}
+
+// TestAwaitedResultShaping: an awaited dispatch that timed out must return
+// the structured collect payload — flattening it to an error string discards
+// the resume note on a task that was just claimed (gone for good). Plain
+// errors stay errors.
+func TestAwaitedResultShaping(t *testing.T) {
+	done := map[string]any{"status": taskDone, "text": "ok"}
+	if res, err := awaitedResult(done); err != nil || res.(map[string]any)["text"] != "ok" {
+		t.Errorf("done result = %v, %v", res, err)
+	}
+	to := map[string]any{"status": taskTimeout, "error": "stalled", "note": "resume it"}
+	res, err := awaitedResult(to)
+	if err != nil {
+		t.Fatalf("timeout must return the structured payload, got err %v", err)
+	}
+	if m, _ := res.(map[string]any); m["note"] != "resume it" {
+		t.Errorf("timeout payload = %v, want the note to survive", res)
+	}
+	if _, err := awaitedResult(map[string]any{"status": taskError, "error": "boom"}); err == nil || !strings.Contains(err.Error(), "boom") {
+		t.Errorf("error status must surface as an error, got %v", err)
+	}
+}
+
+// TestCheckAgentLimitArgs: limit args that would be silently ignored are
+// rejected loudly — agy has no event stream so stall_minutes never applies,
+// and negative timeout_minutes has no meaning (unlike stall_minutes, where
+// negative = disable).
+func TestCheckAgentLimitArgs(t *testing.T) {
+	if err := checkAgentLimitArgs(dispatchArgs{CLI: "agy", StallMinutes: 5}); err == nil {
+		t.Error("agy with stall_minutes must error (no event stream to watch)")
+	}
+	if err := checkAgentLimitArgs(dispatchArgs{CLI: "claude", TimeoutMinutes: -3}); err == nil {
+		t.Error("negative timeout_minutes must error")
+	}
+	if err := checkAgentLimitArgs(dispatchArgs{CLI: "claude", StallMinutes: -1}); err != nil {
+		t.Errorf("negative stall_minutes is the documented disable, got %v", err)
+	}
+	if err := checkAgentLimitArgs(dispatchArgs{CLI: "agy", TimeoutMinutes: 30}); err != nil {
+		t.Errorf("agy with timeout_minutes is fine (its only limit), got %v", err)
+	}
+}
+
+// TestCollectSplitsQueuedFromRunDuration: a background dispatch that waited
+// in the queue must not report the wait as execution time — duration_s is
+// run-only and queued_s carries the wait, or the conductor misreads a fast
+// task behind a slow blocker as a slow task.
+func TestCollectSplitsQueuedFromRunDuration(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("FAKEAGENT_TEXT", "ok")
+	t.Setenv("FAKEAGENT_SLEEP", "1") // both tasks run ~1s; B also queues ~1s behind A
+
+	fakeSrc, err := filepath.Abs("../../testdata/fakeagent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	binDir := t.TempDir()
+	copyExecutable(t, fakeSrc, filepath.Join(binDir, "claude"))
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	projDir := t.TempDir()
+	if err := config.SaveProjects([]config.Project{{ID: "proj1", Name: "proj1", Path: projDir}}); err != nil {
+		t.Fatal(err)
+	}
+	bud, err := budget.New(filepath.Join(t.TempDir(), "usage.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { bud.Close() })
+
+	d := &conductorDeps{
+		a: &app{
+			routing:  config.Routing{Tiers: map[string]string{}},
+			tracker:  bud,
+			channels: map[string]channel.Channel{},
+		},
+		gate:     shipgate.New(shipgate.ModeOff),
+		emb:      replEmbedder{},
+		managers: map[string]*managed{},
+		reg:      newTaskRegistry(context.Background(), 4, nil),
+	}
+
+	resA, err := callTool(t, d, "dispatch", map[string]any{
+		"project": "proj1", "cli": "claude", "message": "slow", "risk": "edit", "background": true,
+	})
+	if err != nil {
+		t.Fatalf("dispatch A: %v", err)
+	}
+	resB, err := callTool(t, d, "dispatch", map[string]any{
+		"project": "proj1", "cli": "claude", "message": "queued", "risk": "edit", "background": true,
+	})
+	if err != nil {
+		t.Fatalf("dispatch B: %v", err)
+	}
+	idB, _ := resB["task_id"].(string)
+	if idB == "" {
+		t.Fatalf("no task id for B: %v", resB)
+	}
+	_ = resA
+
+	deadline := time.Now().Add(8 * time.Second) // B needs ~2s: 1s queued + 1s running
+	for time.Now().Before(deadline) && state(d.reg, idB) != taskDone {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := state(d.reg, idB); got != taskDone {
+		t.Fatalf("task B state = %q, want done", got)
+	}
+	tk, _ := d.reg.Get(idB)
+	out := collectOne(d.reg, tk)
+	queued, _ := out["queued_s"].(float64)
+	dur, _ := out["duration_s"].(float64)
+	if queued < 0.5 {
+		t.Errorf("queued_s = %v, want >= 0.5 (B waited ~1s behind A)", out["queued_s"])
+	}
+	if dur >= 1.7 {
+		t.Errorf("duration_s = %v, want run-only (~1s), not queue+run (~2s)", dur)
+	}
+	if dur <= 0 {
+		t.Errorf("duration_s = %v, want > 0", dur)
+	}
+}
+
+// TestFinishDispatchBackfillsSensedModel: a dispatch that named no model
+// reports the model the host actually used (sensed from its session record)
+// instead of "" — in the result map and the outcome row alike.
+func TestFinishDispatchBackfillsSensedModel(t *testing.T) {
+	tr, err := budget.New(filepath.Join(t.TempDir(), "usage.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+	d := &conductorDeps{a: &app{tracker: tr}}
+	meta := dispatchMeta{ProjectID: "p1", Thread: "codex", CLI: "codex",
+		Model: "", Risk: "edit", Start: time.Now()}
+	res, err := d.finishDispatch(context.Background(), meta,
+		agent.TurnResult{Text: "ok", Model: "gpt-5.6-sol"}, nil)
+	if err != nil {
+		t.Fatalf("finishDispatch: %v", err)
+	}
+	if res["model"] != "gpt-5.6-sol" {
+		t.Errorf("model = %v, want the sensed model backfilled", res["model"])
+	}
+	outs, err := tr.OutcomesSince(context.Background(), time.Now().Add(-time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(outs) != 1 || outs[0].Model != "gpt-5.6-sol" {
+		t.Errorf("outcome row model = %+v, want gpt-5.6-sol", outs)
+	}
+
+	// An explicitly requested model is never overridden by the sensor.
+	res2, err := d.finishDispatch(context.Background(),
+		dispatchMeta{CLI: "codex", Model: "gpt-5", Risk: "edit", Start: time.Now()},
+		agent.TurnResult{Text: "ok", Model: "gpt-5.6-sol"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res2["model"] != "gpt-5" {
+		t.Errorf("model = %v, want the requested model kept", res2["model"])
+	}
+}
+
+// TestDetachedTaskSurvivesServerRestart: the end-to-end survival property.
+// A background dispatch runs detached; the server's root context dies
+// mid-run (styx mcp exiting); the task file keeps state=running with the
+// pid; a second server lifetime scans the same dir, re-adopts the live
+// turn, watches it to completion, and collect returns the result.
+func TestDetachedTaskSurvivesServerRestart(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("FAKEAGENT_TEXT", "restart survivor")
+	t.Setenv("FAKEAGENT_SESSION", "sess-restart")
+	t.Setenv("FAKEAGENT_SLEEP", "2") // outlives server lifetime 1
+
+	fakeSrc, err := filepath.Abs("../../testdata/fakeagent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	binDir := t.TempDir()
+	copyExecutable(t, fakeSrc, filepath.Join(binDir, "claude"))
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	projDir := t.TempDir()
+	if err := config.SaveProjects([]config.Project{{ID: "proj1", Name: "proj1", Path: projDir}}); err != nil {
+		t.Fatal(err)
+	}
+	tasksDir := t.TempDir()
+	newDeps := func(ctx context.Context) *conductorDeps {
+		bud, err := budget.New(filepath.Join(t.TempDir(), "usage.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { bud.Close() })
+		d := &conductorDeps{
+			a: &app{
+				routing:  config.Routing{Tiers: map[string]string{}},
+				tracker:  bud,
+				channels: map[string]channel.Channel{},
+			},
+			gate:     shipgate.New(shipgate.ModeOff),
+			emb:      replEmbedder{},
+			managers: map[string]*managed{},
+			reg:      newTaskRegistry(ctx, 4, nil),
+		}
+		d.reg.dir = tasksDir
+		return d
+	}
+
+	// Server lifetime 1: dispatch, wait for the pid to persist, die.
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	d1 := newDeps(ctx1)
+	res, err := callTool(t, d1, "dispatch", map[string]any{
+		"project": "proj1", "cli": "claude", "message": "long work", "risk": "edit", "background": true,
+	})
+	if err != nil {
+		t.Fatalf("dispatch: %v", err)
+	}
+	id1, _ := res["task_id"].(string)
+	taskPath := ""
+	waitFor(t, "pid persisted", func() bool {
+		files, _ := filepath.Glob(filepath.Join(tasksDir, "*.json"))
+		for _, f := range files {
+			var tf taskFile
+			b, _ := os.ReadFile(f)
+			if json.Unmarshal(b, &tf) == nil && tf.ID == id1 && tf.PID > 0 {
+				taskPath = f
+				return true
+			}
+		}
+		return false
+	})
+	cancel1() // the server dies; the watch detaches, the turn keeps running
+	waitFor(t, "state stays running on disk", func() bool {
+		var tf taskFile
+		b, _ := os.ReadFile(taskPath)
+		return json.Unmarshal(b, &tf) == nil && tf.State == taskRunning
+	})
+
+	// Server lifetime 2: scan, re-adopt, watch to completion, collect.
+	d2 := newDeps(context.Background())
+	adopted := adoptOrphanedTaskFiles(tasksDir, 7*24*time.Hour)
+	if len(adopted) != 1 {
+		t.Fatalf("want 1 adoptable file, got %d", len(adopted))
+	}
+	if adopted[0].State != taskRunning || adopted[0].PID <= 0 {
+		t.Fatalf("adopted file = %+v, want running with pid", adopted[0])
+	}
+	d2.adoptRunningTask(adopted[0])
+
+	var tk bgTask
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if got, ok := d2.reg.Get("o1"); ok && isTerminal(got.State) {
+			tk = got
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if tk.State != taskDone {
+		t.Fatalf("adopted task state = %q, want done (err: %s)", tk.State, tk.Err)
+	}
+	out := collectOne(d2.reg, tk)
+	if out["text"] != "restart survivor" {
+		t.Errorf("collect text = %v, want the detached turn's result", out["text"])
+	}
+	if out["status"] != taskDone {
+		t.Errorf("collect status = %v", out["status"])
 	}
 }

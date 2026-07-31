@@ -93,8 +93,7 @@ func main() {
 
 	if len(rest) == 0 {
 		// Bare `styx` launches the configured conductor host with the styx MCP
-		// toolbelt in the current project. `styx repl` still opens the
-		// classic v0.2 REPL.
+		// toolbelt in the current project (`styx chat` is the chat surface).
 		globalQuiet = quiet
 		globalVerbose = verbose
 		globalProjectAlias = projectAlias

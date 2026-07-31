@@ -39,7 +39,7 @@ import (
 	"github.com/ishaanbatra/styx/internal/target"
 )
 
-// managed is one project's dispatch bundle (mirrors replSession.bind).
+// managed is one project's dispatch bundle.
 type managed struct {
 	mgr *agent.Manager
 	mem *memory.Store
@@ -110,7 +110,7 @@ func newConductorDeps(a *app, rootCtx context.Context) *conductorDeps {
 	// The ollama watcher summarizes cross-agent liveness into the board note,
 	// which the piggyback bg line and thread_status surface. Off the server's
 	// root context (dies with the server — no daemons); best-effort like the
-	// REPL's, gated on Task 5's ollama_enabled upgrade flag.
+	// classic REPL's was, gated on Task 5's ollama_enabled upgrade flag.
 	if a.routing.Watch.OllamaEnabled {
 		w := &activity.Watcher{
 			BaseURL:   a.routing.Ollama.Host,
@@ -138,7 +138,7 @@ func (d *conductorDeps) mirrorNow() {
 
 // removeMirror deletes the disk mirror file on server shutdown so a later
 // `styx watch` shows the "no live activity" nudge instead of this session's
-// stale final frame (mirrors the REPL's identical cleanup step in repl.go).
+// stale final frame (the classic REPL had the identical cleanup step).
 // A missing file is not an error; any other removal failure is narrated,
 // never fatal — shutdown must still complete.
 func (d *conductorDeps) removeMirror() {
@@ -367,10 +367,14 @@ func dispatchSignals(message string) string {
 }
 
 // outcomeErrKind classifies a completed command's error for the outcome row:
-// the channel's classified kind when available, else "other". "" on success.
+// the agent turn's timeout, the channel's classified kind when available,
+// else "other". "" on success.
 func outcomeErrKind(err error) string {
 	if err == nil {
 		return ""
+	}
+	if _, ok := agent.AsTimeout(err); ok {
+		return "timeout"
 	}
 	var ce *channel.ClassifiedError
 	if errors.As(err, &ce) {
@@ -398,10 +402,22 @@ type dispatchMeta struct {
 // errors are narrated, never fail the dispatch — budget events are already
 // recorded inside Manager.Dispatch) and shapes the dispatch result map.
 func (d *conductorDeps) finishDispatch(ctx context.Context, meta dispatchMeta, res agent.TurnResult, dispatchErr error) (map[string]any, error) {
+	if errors.Is(dispatchErr, agent.ErrWatchDetached) {
+		// The turn is not terminal — the watch died with this server. No
+		// outcome row: the lifetime that sees the real end records it.
+		return nil, dispatchErr
+	}
 	durS := math.Round(time.Since(meta.Start).Seconds()*10) / 10
+	model := meta.Model
+	if model == "" {
+		// The dispatch named no model; the host's own session record says
+		// which one it actually used (sensed by the Manager) — report that
+		// instead of "".
+		model = res.Model
+	}
 	if rerr := d.a.tracker.RecordOutcome(ctx, budget.Outcome{
 		Project: meta.ProjectID, Thread: meta.Thread, TaskID: meta.TaskID,
-		CLI: meta.CLI, Model: meta.Model, Signals: meta.Signals, Risk: meta.Risk,
+		CLI: meta.CLI, Model: model, Signals: meta.Signals, Risk: meta.Risk,
 		DurationS: durS, TokensIn: res.InputTokens, TokensOut: res.OutputTokens,
 		ErrorKind: outcomeErrKind(dispatchErr), Background: meta.Background,
 	}); rerr != nil {
@@ -413,7 +429,7 @@ func (d *conductorDeps) finishDispatch(ctx context.Context, meta dispatchMeta, r
 	return map[string]any{
 		"thread": meta.Thread, "cli": meta.CLI, "text": res.Text,
 		"tokens_in": res.InputTokens, "tokens_out": res.OutputTokens,
-		"model": meta.Model, "duration_s": durS,
+		"model": model, "duration_s": durS,
 	}, nil
 }
 
@@ -442,10 +458,6 @@ func (d *conductorDeps) managerForProject(p project.Project) (*managed, error) {
 		mem.Close()
 		return nil, err
 	}
-	timeout := 10 * time.Minute
-	if d.a.routing.Budget.Claude.TimeoutMinutes > 0 {
-		timeout = time.Duration(d.a.routing.Budget.Claude.TimeoutMinutes) * time.Minute
-	}
 	och := rawChannel(d.a.channels["ollama"])
 	m := &managed{mem: mem, mgr: &agent.Manager{
 		Project:   p,
@@ -469,7 +481,9 @@ func (d *conductorDeps) managerForProject(p project.Project) (*managed, error) {
 		},
 		ThresholdPct: d.a.routing.Brain.ContextThresholdPct,
 		DistillModel: d.a.routing.Tiers["haiku"],
-		Timeout:      timeout,
+		Limits:       agentLimits(d.a.routing),
+		FirstEvent:   agent.DefaultFirstEventTimeout,
+		HostInfo:     agent.HostSessionFor,
 		Logf:         logStatus,
 		Board:        d.board,
 	}}
@@ -477,33 +491,147 @@ func (d *conductorDeps) managerForProject(p project.Project) (*managed, error) {
 	return m, nil
 }
 
+// adoptRunningTask re-attaches one prior-lifetime detached dispatch: the
+// manager watches its pid + output file to a terminal state through the
+// normal dispatch lifecycle (board, budget outcome row, thread bookkeeping,
+// turn limits re-armed from the persisted start time). A dead pid resolves
+// immediately — to the recovered result when the output file holds one, or
+// to a died-without-result error. The project binds by the persisted STABLE
+// id, never the alias — `""` would re-resolve to whatever directory this
+// server happens to run in, attaching project A's session to project B's
+// threads. An unresolvable id refuses adoption and leaves the file
+// untouched for a correctly-homed server; any other pre-watch failure kills
+// the pid group first — a detached process must never outlive its
+// supervision unsupervised.
+func (d *conductorDeps) adoptRunningTask(tf taskFile) {
+	m, err := d.managerForID(tf.ProjectID)
+	if err != nil {
+		logStatus("task %s not adopted (%v) — it keeps running; a styx mcp that can resolve project %q will adopt it", tf.ID, err, tf.ProjectID)
+		return
+	}
+	run := func(bctx context.Context, id string) (map[string]any, error) {
+		start := tf.Started
+		if start.IsZero() {
+			start = time.Now()
+		}
+		meta := dispatchMeta{ProjectID: tf.ProjectID, Thread: tf.Thread, CLI: tf.CLI,
+			Model: tf.Model, Risk: tf.Risk, Signals: tf.Signals,
+			TaskID: id, Background: tf.Background, Start: start}
+		spec := agent.DispatchSpec{Thread: tf.Thread, CLI: tf.CLI, Model: tf.Model,
+			ReadOnly: tf.Risk == "read",
+			Detach: &agent.DetachedIO{OutputPath: tf.Output, ErrPath: tf.Stderr,
+				AdoptPID: tf.PID, AdoptStarted: tf.Started}}
+		d.mirrorNow()
+		res, derr := m.mgr.Dispatch(bctx, spec, nil)
+		d.mirrorNow()
+		if derr != nil && !errors.Is(derr, agent.ErrWatchDetached) {
+			if _, isTimeout := agent.AsTimeout(derr); !isTimeout && agent.PIDAlive(tf.PID) {
+				logStatus("task %s adoption failed (%v) — killing pid %d so it cannot run unsupervised", id, derr, tf.PID)
+				agent.KillDetached(tf.PID, 10*time.Second)
+			}
+		}
+		return d.finishDispatch(bctx, meta, res, derr)
+	}
+	d.reg.adoptRunning(tf, run)
+}
+
+// managerForID binds a project by its persisted stable id — the adoption
+// path's resolution, immune to what directory this server was launched in.
+func (d *conductorDeps) managerForID(projectID string) (*managed, error) {
+	if projectID == "" {
+		return nil, fmt.Errorf("no project id persisted")
+	}
+	projects, err := config.LoadProjects()
+	if err != nil {
+		return nil, fmt.Errorf("load projects: %w", err)
+	}
+	for _, p := range projects {
+		if p.ID == projectID {
+			return d.managerForProject(p)
+		}
+	}
+	// The launch-dir project may be unregistered; it still resolves when
+	// this server runs in it.
+	if p, rerr := resolveGlobalTarget(""); rerr == nil && p.ID == projectID {
+		return d.managerForProject(p)
+	}
+	return nil, fmt.Errorf("project %q not registered here", projectID)
+}
+
 // collectOne shapes one task's collect payload. Finished tasks (done, error,
-// orphaned) are claimed by being collected; live tasks report status only.
+// timeout, orphaned) are claimed by being collected; live tasks report
+// status only. Every payload carries queued_s (registry wait before the run
+// started) so queue time is never mistaken for execution time — duration_s
+// in results is run-only.
 func collectOne(reg *taskRegistry, tk bgTask) map[string]any {
 	switch tk.State {
 	case taskQueued, taskRunning:
 		out := map[string]any{
 			"task_id": tk.ID, "status": tk.State,
 			"elapsed_s": math.Round(time.Since(tk.Created).Seconds()*10) / 10,
+			"queued_s":  queuedSeconds(tk),
 		}
 		if tk.QueuedBehind != "" {
 			out["queued_behind"] = tk.QueuedBehind
 		}
 		return out
 	case taskDone:
-		out := map[string]any{"task_id": tk.ID, "status": taskDone}
+		out := map[string]any{"task_id": tk.ID, "status": taskDone,
+			"queued_s": queuedSeconds(tk)}
 		for k, v := range tk.Result {
 			out[k] = v
 		}
 		reg.Claim(tk.ID)
 		return out
-	default: // error, orphaned
+	default: // error, timeout, orphaned
 		reg.Claim(tk.ID)
-		return map[string]any{
+		out := map[string]any{
 			"task_id": tk.ID, "status": tk.State, "error": tk.Err,
 			"thread": tk.Spec.Thread, "cli": tk.Spec.CLI,
+			"queued_s": queuedSeconds(tk),
 		}
+		if tk.State == taskTimeout {
+			out["timeout_phase"] = tk.TimeoutPhase
+			out["note"] = timeoutNote(tk.Spec.CLI, tk.TimeoutPhase, tk.TimeoutSawOutput)
+		}
+		return out
 	}
+}
+
+// queuedSeconds is the registry wait before a task's run started, rounded to
+// 0.1s: Started−Created once running, time-since-Created while still queued.
+func queuedSeconds(tk bgTask) float64 {
+	wait := time.Since(tk.Created)
+	switch {
+	case !tk.Started.IsZero():
+		wait = tk.Started.Sub(tk.Created)
+	case !tk.Finished.IsZero():
+		// Never ran (orphaned while queued): the wait ended when it died,
+		// not at collect time — a dead-server gap is not queue time.
+		wait = tk.Finished.Sub(tk.Created)
+	}
+	if wait < 0 {
+		wait = 0
+	}
+	return math.Round(wait.Seconds()*10) / 10
+}
+
+// timeoutNote tells the conductor what a timeout kill actually left behind,
+// per phase, CLI, and evidence — promising a resumable session that doesn't
+// exist (evidence-clean spawn kills ran nothing; agy has no session resume),
+// or claiming "nothing ran" when the CLI demonstrably produced output, would
+// make it re-do or skip the wrong work.
+func timeoutNote(cli, phase string, sawOutput bool) string {
+	if phase == string(agent.TimeoutSpawn) {
+		if sawOutput {
+			return "killed before any parseable protocol event, but the CLI DID produce output (protocol drift?) — real work may have run; check the workspace before re-dispatching"
+		}
+		return "the spawn produced no work — nothing ran and there is nothing to recover; re-dispatch the same message if still needed"
+	}
+	if cli == "agy" {
+		return "timed out mid-run — agy sessions cannot be resumed; the workspace survives, check it for completed work before re-doing anything"
+	}
+	return "timed out mid-run — the session and workspace survive; dispatch to the same thread to resume, and check the workspace for completed work before re-doing anything"
 }
 
 // attributedMessage appends the styx commit-trailer instruction to
@@ -518,15 +646,73 @@ func attributedMessage(msg, risk string) string {
 }
 
 type dispatchArgs struct {
-	Project      string   `json:"project"`
-	Thread       string   `json:"thread"`
-	CLI          string   `json:"cli"`
-	Message      string   `json:"message"`
-	Model        string   `json:"model"`
-	Risk         string   `json:"risk"`
-	ExtraRoots   []string `json:"extra_roots"`
-	ConfirmToken string   `json:"confirm_token"`
-	Background   bool     `json:"background"`
+	Project        string   `json:"project"`
+	Thread         string   `json:"thread"`
+	CLI            string   `json:"cli"`
+	Message        string   `json:"message"`
+	Model          string   `json:"model"`
+	Risk           string   `json:"risk"`
+	ExtraRoots     []string `json:"extra_roots"`
+	ConfirmToken   string   `json:"confirm_token"`
+	Background     bool     `json:"background"`
+	TimeoutMinutes int      `json:"timeout_minutes"` // per-dispatch wall-clock override; 0 = defaults
+	StallMinutes   int      `json:"stall_minutes"`   // per-dispatch stall override; <0 disables, 0 = defaults
+}
+
+// agentDispatchSpec renders MCP dispatch args as the manager's DispatchSpec —
+// the one place the timeout_minutes/stall_minutes overrides cross into the
+// agent layer, shared by dispatch and dispatch_parallel so neither path can
+// silently drop them.
+func agentDispatchSpec(in dispatchArgs, model string) agent.DispatchSpec {
+	spec := agent.DispatchSpec{
+		Thread: in.Thread, CLI: in.CLI, Model: model,
+		Message: attributedMessage(in.Message, in.Risk), ExtraRoots: in.ExtraRoots,
+		ReadOnly: in.Risk == "read",
+		Timeout:  time.Duration(in.TimeoutMinutes) * time.Minute,
+	}
+	if in.StallMinutes < 0 {
+		spec.Stall = -1 // legitimately silent work: backstop only
+	} else {
+		spec.Stall = time.Duration(in.StallMinutes) * time.Minute
+	}
+	return spec
+}
+
+// checkOneShotArgs rejects agent-turn limit args on ollama/mlx one-shots:
+// they have no agent turn, so the overrides would be silently ignored — and
+// the conductor cannot observe an ignored argument.
+func checkOneShotArgs(in dispatchArgs) error {
+	if in.TimeoutMinutes != 0 || in.StallMinutes != 0 {
+		return fmt.Errorf("%s one-shots take no timeout_minutes/stall_minutes — those bound agent turns (claude/codex/agy); drop them", in.CLI)
+	}
+	return nil
+}
+
+// checkAgentLimitArgs rejects limit args an agent dispatch would silently
+// ignore: agy has no event stream, so stall_minutes never applies to it (its
+// only limit is timeout_minutes), and a negative timeout_minutes has no
+// meaning (unlike stall_minutes, where negative = disable).
+func checkAgentLimitArgs(in dispatchArgs) error {
+	if in.CLI == "agy" && in.StallMinutes != 0 {
+		return fmt.Errorf("agy has no event stream — stall_minutes does not apply; only timeout_minutes bounds agy dispatches")
+	}
+	if in.TimeoutMinutes < 0 {
+		return fmt.Errorf("timeout_minutes must be >= 0 (got %d); to disable stall detection use stall_minutes: -1", in.TimeoutMinutes)
+	}
+	return nil
+}
+
+// awaitedResult shapes an awaited dispatch's terminal payload. A timeout
+// returns the structured collect map — the task was just claimed, so
+// flattening it to an error string would discard the resume note for good.
+// Other failures surface as plain errors, as before.
+func awaitedResult(r map[string]any) (any, error) {
+	switch r["status"] {
+	case taskDone, taskTimeout:
+		return r, nil
+	default:
+		return nil, fmt.Errorf("%v", r["error"])
+	}
 }
 
 // conductorTools builds the dispatch + thread_status tool set bound to d.
@@ -543,19 +729,23 @@ func conductorToolsWithHeartbeatInterval(d *conductorDeps, heartbeatInterval tim
 				"By default this WAITS: live progress streams while the agent works and the result returns inline — " +
 				"use it for anything the user is waiting on. background:true detaches instead (returns a task_id; " +
 				"collect fetches the result) — only when the user explicitly wants to keep working meanwhile. " +
-				"For several agents at once use dispatch_parallel. risk: read|edit|ship. ship requires the confirm_token handshake.",
+				"For several agents at once use dispatch_parallel. risk: read|edit|ship. ship requires the confirm_token handshake. " +
+				"Note: codex edit dispatches run sandboxed with NO network — the agent cannot git push; publish via a " +
+				"ship-risk dispatch instead. Linked-worktree projects get their main repo auto-granted (--add-dir).",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"project":       map[string]any{"type": "string", "description": "registered project alias; empty = the project styx was launched in"},
-					"thread":        map[string]any{"type": "string", "description": "thread name; empty = cli name"},
-					"cli":           map[string]any{"type": "string", "enum": []string{"claude", "codex", "agy", "ollama", "mlx"}},
-					"message":       map[string]any{"type": "string"},
-					"model":         map[string]any{"type": "string", "description": "tier (opus|sonnet|haiku) or raw model id; empty = channel default (ollama uses the routing brain model; mlx uses its adapter default)"},
-					"risk":          map[string]any{"type": "string", "enum": []string{"read", "edit", "ship"}},
-					"extra_roots":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-					"confirm_token": map[string]any{"type": "string"},
-					"background":    map[string]any{"type": "boolean", "description": "true = return a task_id immediately and run in the background; collect fetches the result"},
+					"project":         map[string]any{"type": "string", "description": "registered project alias; empty = the project styx was launched in"},
+					"thread":          map[string]any{"type": "string", "description": "thread name; empty = cli name"},
+					"cli":             map[string]any{"type": "string", "enum": []string{"claude", "codex", "agy", "ollama", "mlx"}},
+					"message":         map[string]any{"type": "string"},
+					"model":           map[string]any{"type": "string", "description": "tier (opus|sonnet|haiku) or raw model id; empty = channel default (ollama uses the routing brain model; mlx uses its adapter default)"},
+					"risk":            map[string]any{"type": "string", "enum": []string{"read", "edit", "ship"}},
+					"extra_roots":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"confirm_token":   map[string]any{"type": "string"},
+					"background":      map[string]any{"type": "boolean", "description": "true = return a task_id immediately and run in the background; collect fetches the result"},
+					"timeout_minutes": map[string]any{"type": "integer", "description": "wall-clock cap for this dispatch, agent CLIs only — rejected on ollama/mlx one-shots (empty = generous default; negative rejected). Hangs are caught by output-stall detection, so only set this to bound a task you want stopped even while it is still active. On unix, kills allow a short flush grace, so the cap is soft by up to a minute"},
+					"stall_minutes":   map[string]any{"type": "integer", "description": "no-output stall cap for this dispatch, claude/codex only — rejected on agy (no event stream; only timeout_minutes bounds it) and on one-shots (empty = default, ~15m). Set higher — or negative to disable stall detection entirely — for work that is legitimately silent longer than that; the wall clock still bounds it"},
 				},
 				"required": []string{"cli", "message", "risk"},
 			},
@@ -576,6 +766,13 @@ func conductorToolsWithHeartbeatInterval(d *conductorDeps, heartbeatInterval tim
 					return nil, fmt.Errorf("risk must be read|edit|ship, got %q", in.Risk)
 				}
 				oneShot := in.CLI == "ollama" || in.CLI == "mlx"
+				if oneShot {
+					if err := checkOneShotArgs(in); err != nil {
+						return nil, err
+					}
+				} else if err := checkAgentLimitArgs(in); err != nil {
+					return nil, err
+				}
 				if in.Background {
 					if in.Risk == "ship" {
 						return nil, fmt.Errorf("ship-risk dispatch cannot run in background — the confirmation handshake is interactive; dispatch it synchronously")
@@ -660,11 +857,7 @@ func conductorToolsWithHeartbeatInterval(d *conductorDeps, heartbeatInterval tim
 					Model: model, Risk: in.Risk, Signals: dispatchSignals(in.Message),
 					Start: start,
 				}
-				spec := agent.DispatchSpec{
-					Thread: in.Thread, CLI: in.CLI, Model: model,
-					Message: attributedMessage(in.Message, in.Risk), ExtraRoots: in.ExtraRoots,
-					ReadOnly: in.Risk == "read",
-				}
+				spec := agentDispatchSpec(in, model)
 				if in.Background {
 					runFn := func(bctx context.Context, id string) (map[string]any, error) {
 						// bctx is the server's root context: the task survives
@@ -674,14 +867,17 @@ func conductorToolsWithHeartbeatInterval(d *conductorDeps, heartbeatInterval tim
 						bmeta := meta
 						bmeta.Background = true
 						bmeta.TaskID = id
+						bmeta.Start = time.Now() // run start: queue wait is not execution time
+						dspec := spec
+						dspec.Detach = d.reg.detachIO(id) // survives this server; nil (attached) in tests
 						d.mirrorNow()
-						res, derr := m.mgr.Dispatch(bctx, spec, nil)
+						res, derr := m.mgr.Dispatch(bctx, dspec, nil)
 						d.mirrorNow()
 						return d.finishDispatch(bctx, bmeta, res, derr)
 					}
 					id, state := d.reg.Spawn(taskSpec{
 						Project: in.Project, ProjectID: m.mgr.ProjectID, Thread: thread,
-						CLI: in.CLI, Model: model, Risk: in.Risk,
+						CLI: in.CLI, Model: model, Risk: in.Risk, Signals: meta.Signals, Background: true,
 					}, runFn)
 					return map[string]any{"task_id": id, "thread": thread, "cli": in.CLI, "status": state}, nil
 				}
@@ -697,14 +893,17 @@ func conductorToolsWithHeartbeatInterval(d *conductorDeps, heartbeatInterval tim
 				runFn := func(bctx context.Context, id string) (map[string]any, error) {
 					ameta := meta
 					ameta.TaskID = id
+					ameta.Start = time.Now() // run start: queue wait is not execution time
+					dspec := spec
+					dspec.Detach = d.reg.detachIO(id) // survives this server; nil (attached) in tests
 					d.mirrorNow()
-					res, derr := m.mgr.Dispatch(bctx, spec, nil)
+					res, derr := m.mgr.Dispatch(bctx, dspec, nil)
 					d.mirrorNow()
 					return d.finishDispatch(bctx, ameta, res, derr)
 				}
 				id, _ := d.reg.Spawn(taskSpec{
 					Project: in.Project, ProjectID: m.mgr.ProjectID, Thread: thread,
-					CLI: in.CLI, Model: model, Risk: in.Risk,
+					CLI: in.CLI, Model: model, Risk: in.Risk, Signals: meta.Signals,
 				}, runFn)
 				notify, _ := mcpserver.ProgressFn(ctx)
 				out := d.awaitTasks(ctx, []string{id}, notify)
@@ -712,11 +911,7 @@ func conductorToolsWithHeartbeatInterval(d *conductorDeps, heartbeatInterval tim
 					return map[string]any{"detached": true, "task_id": id,
 						"note": "await interrupted; the task keeps running — collect fetches its result"}, nil
 				}
-				r := out.Results[0]
-				if r["status"] != taskDone {
-					return nil, fmt.Errorf("%v", r["error"])
-				}
-				return r, nil
+				return awaitedResult(out.Results[0])
 			},
 		},
 		{
@@ -847,12 +1042,12 @@ func conductorToolsWithHeartbeatInterval(d *conductorDeps, heartbeatInterval tim
 					stopHeartbeat := startPipelineHeartbeat(ctx, progressWriter, in.Pipeline, heartbeatInterval)
 					defer stopHeartbeat()
 				}
-				switch in.Pipeline { // same calls as the REPL pipelines map (repl.go:625)
+				switch in.Pipeline { // the pipeline entries the classic REPL used to wire
 				case "research":
 					if err := cmdResearch(ctx, d.a, prog, []string{in.Arg}); err != nil {
 						return nil, fmt.Errorf("pipeline research: %w", err)
 					}
-					// Mirror the REPL's research entry: index the newest brief
+					// Index the newest brief
 					// into project memory for recall. Best-effort like
 					// indexNewestBrief itself — failures are narrated on
 					// stderr, never fail the already-completed research.
@@ -883,7 +1078,7 @@ func conductorToolsWithHeartbeatInterval(d *conductorDeps, heartbeatInterval tim
 						return nil, fmt.Errorf("pipeline review: %w", err)
 					}
 				case "intel":
-					// Mirror the REPL's intel entry (cmdIntel with the focused
+					// Run cmdIntel (with the focused
 					// project's name): the MCP server's "current" project is
 					// its cwd project — the launcher starts `styx mcp` in the
 					// project dir — resolved via resolveGlobalTarget exactly
@@ -1073,13 +1268,15 @@ func conductorToolsWithHeartbeatInterval(d *conductorDeps, heartbeatInterval tim
 						"items": map[string]any{
 							"type": "object",
 							"properties": map[string]any{
-								"project":     map[string]any{"type": "string", "description": "registered project alias; empty = the project styx was launched in"},
-								"thread":      map[string]any{"type": "string", "description": "thread name; empty = cli name"},
-								"cli":         map[string]any{"type": "string", "enum": []string{"claude", "codex", "agy"}},
-								"message":     map[string]any{"type": "string"},
-								"model":       map[string]any{"type": "string", "description": "tier (opus|sonnet|haiku) or raw model id; empty = channel default"},
-								"risk":        map[string]any{"type": "string", "enum": []string{"read", "edit"}},
-								"extra_roots": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+								"project":         map[string]any{"type": "string", "description": "registered project alias; empty = the project styx was launched in"},
+								"thread":          map[string]any{"type": "string", "description": "thread name; empty = cli name"},
+								"cli":             map[string]any{"type": "string", "enum": []string{"claude", "codex", "agy"}},
+								"message":         map[string]any{"type": "string"},
+								"model":           map[string]any{"type": "string", "description": "tier (opus|sonnet|haiku) or raw model id; empty = channel default"},
+								"risk":            map[string]any{"type": "string", "enum": []string{"read", "edit"}},
+								"extra_roots":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+								"timeout_minutes": map[string]any{"type": "integer", "description": "wall-clock cap for this task (empty = generous default; negative rejected); on unix, soft by up to a minute of flush grace"},
+								"stall_minutes":   map[string]any{"type": "integer", "description": "no-output stall cap for this task, claude/codex only — rejected on agy (empty = default, ~15m; negative disables stall detection)"},
 							},
 							"required": []string{"cli", "message", "risk"},
 						},
@@ -1122,6 +1319,10 @@ func conductorToolsWithHeartbeatInterval(d *conductorDeps, heartbeatInterval tim
 						fail(fmt.Errorf("risk must be read|edit in a parallel dispatch, got %q", tin.Risk))
 						continue
 					}
+					if err := checkAgentLimitArgs(tin); err != nil {
+						fail(err)
+						continue
+					}
 					if err := d.spawnBudgetCheck(ctx, tin.CLI); err != nil {
 						fail(err)
 						continue
@@ -1144,23 +1345,22 @@ func conductorToolsWithHeartbeatInterval(d *conductorDeps, heartbeatInterval tim
 						Model: model, Risk: tin.Risk, Signals: dispatchSignals(tin.Message),
 						Start: time.Now(),
 					}
-					spec := agent.DispatchSpec{
-						Thread: tin.Thread, CLI: tin.CLI, Model: model,
-						Message: attributedMessage(tin.Message, tin.Risk), ExtraRoots: tin.ExtraRoots,
-						ReadOnly: tin.Risk == "read",
-					}
+					spec := agentDispatchSpec(tin, model)
 					mgr := m.mgr
 					runFn := func(bctx context.Context, id string) (map[string]any, error) {
 						ameta := meta
 						ameta.TaskID = id
+						ameta.Start = time.Now() // run start: queue wait is not execution time
+						dspec := spec
+						dspec.Detach = d.reg.detachIO(id) // survives this server; nil (attached) in tests
 						d.mirrorNow()
-						res, derr := mgr.Dispatch(bctx, spec, nil)
+						res, derr := mgr.Dispatch(bctx, dspec, nil)
 						d.mirrorNow()
 						return d.finishDispatch(bctx, ameta, res, derr)
 					}
 					id, _ := d.reg.Spawn(taskSpec{
 						Project: tin.Project, ProjectID: m.mgr.ProjectID, Thread: thread,
-						CLI: tin.CLI, Model: model, Risk: tin.Risk,
+						CLI: tin.CLI, Model: model, Risk: tin.Risk, Signals: meta.Signals,
 					}, runFn)
 					ids = append(ids, id)
 					idIndex[id] = i

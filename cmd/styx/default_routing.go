@@ -14,6 +14,16 @@ agy.cap_pct              = 80
 agy.messages_per_5h      = 100
 agy.messages_per_week    = 500
 ollama.cap_pct           = 0    # local, unlimited
+# Per-CLI time limits (uncomment to override styx defaults):
+#   <cli>.timeout_minutes      — CLI-verb channel sends (default 10m)
+#   <cli>.turn_timeout_minutes — agent-turn wall-clock backstop
+#                                (default 120m claude/codex, 30m agy)
+#   <cli>.stall_minutes        — agent-turn no-output kill for streaming CLIs
+#                                (default 15m; agy has no stream, always off)
+# Liveness, not the clock, is the primary hang detector — keep the backstop
+# generous so slow-but-healthy dispatches are never killed for taking long.
+# claude.turn_timeout_minutes = 120
+# claude.stall_minutes        = 15
 
 # ── Ollama model residency ──
 # Short chat residency leaves memory available for cloud CLI subprocesses.
@@ -184,7 +194,7 @@ fallback = ["claude:sonnet", "ollama:qwen2.5-coder:7b"]
 [models]
 refresh_interval_hours = 24
 
-# ── REPL brain ──
+# ── Local brain (chat summaries, memory embeddings, watch summarizer) ──
 [brain]
 model                 = "qwen2.5-coder:7b"
 embed_model           = "nomic-embed-text"
@@ -192,7 +202,7 @@ confidence_threshold  = 0.5
 context_threshold_pct = 70
 fable_weekly_cap      = 80   # caps fable messages before the tier degrades to opus
 
-# Tier -> claude CLI model alias. The brain emits tiers; the REPL maps them here.
+# Tier -> claude CLI model alias for tiered claude dispatch.
 # NOTE: the "fable" tier mapped to opus during the 2026-06-12 suspension; Fable 5
 # is callable again since mid-2026 and now maps to "fable" (safety classifiers may
 # transparently serve opus for flagged requests).
@@ -201,6 +211,13 @@ fable  = "fable"
 opus   = "opus"
 sonnet = "sonnet"
 haiku  = "haiku"
+
+# ── Chat (styx chat — host-sticky conversation surface) ──
+[chat]
+# host CLI for new conversations: claude | codex ("" = [conductor] host)
+host = ""
+# context %% that triggers an invisible handoff to a fresh session (0 = 80)
+handoff_threshold_pct = 80
 
 # ── Conductor (frontier-brain launcher + MCP toolbelt) ──
 [conductor]

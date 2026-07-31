@@ -586,6 +586,59 @@ func EnsureOllamaHost(content string) (string, bool) {
 	return trimmed + "\n\n# ── Ollama connection ──\n[ollama]\n" + ollamaHostKnob + "\n", true
 }
 
+// turnLimitDocsBlock is the seeded per-CLI time-limit documentation comment,
+// injected into pre-existing [budget] sections by EnsureTurnLimitDocs. Keep
+// this aligned with the block in cmd/styx/default_routing.go so seeded and
+// upgraded configs agree — a user's routing.toml is the only user-facing
+// documentation of these knobs.
+const turnLimitDocsBlock = `# Per-CLI time limits (uncomment to override styx defaults):
+#   <cli>.timeout_minutes      — CLI-verb channel sends (default 10m)
+#   <cli>.turn_timeout_minutes — agent-turn wall-clock backstop
+#                                (default 120m claude/codex, 30m agy)
+#   <cli>.stall_minutes        — agent-turn no-output kill for streaming CLIs
+#                                (default 15m; agy has no stream, always off)
+# Liveness, not the clock, is the primary hang detector — keep the backstop
+# generous so slow-but-healthy dispatches are never killed for taking long.
+# claude.turn_timeout_minutes = 120
+# claude.stall_minutes        = 15`
+
+// EnsureTurnLimitDocs injects the time-limit documentation block into an
+// existing [budget] section when nothing there mentions turn_timeout_minutes
+// yet (commented or set). Idempotent; a config with no [budget] section is
+// left untouched (the knobs still work — this is discoverability, not
+// behavior).
+func EnsureTurnLimitDocs(content string) (string, bool) {
+	if strings.Contains(content, "turn_timeout_minutes") {
+		return content, false
+	}
+	lines := strings.Split(content, "\n")
+	for i, line := range lines {
+		if strings.TrimSpace(line) != "[budget]" {
+			continue
+		}
+		end := len(lines)
+		for j := i + 1; j < len(lines); j++ {
+			trimmed := strings.TrimSpace(lines[j])
+			if len(trimmed) > 0 && trimmed[0] == '[' {
+				end = j
+				break
+			}
+		}
+		// Insert before the section's trailing blank lines so the block
+		// reads as part of [budget].
+		insert := end
+		for insert > i+1 && strings.TrimSpace(lines[insert-1]) == "" {
+			insert--
+		}
+		out := make([]string, 0, len(lines)+10)
+		out = append(out, lines[:insert]...)
+		out = append(out, strings.Split(turnLimitDocsBlock, "\n")...)
+		out = append(out, lines[insert:]...)
+		return strings.Join(out, "\n"), true
+	}
+	return content, false
+}
+
 // conductorTaskCapKnob is the seeded max_background_tasks knob, injected into
 // pre-B1 configs by EnsureConductorTaskCap. Kept identical in spirit to the
 // block in cmd/styx/default_routing.go so seeded and upgraded configs agree.
@@ -775,21 +828,22 @@ func RewriteRoutingGeminiToAgy(content string) (string, int) {
 // Named fields keep callers stable as new idempotent routing migrations are
 // added.
 type UpgradeResult struct {
-	GeminiRewrites     int
-	OllamaRewrites     int
-	MLXRewrites        int
-	ImplementInjected  bool
-	FableRestored      bool
-	OllamaHostInjected bool
-	TaskCapInjected    bool
-	HostInjected       bool
-	WatchInjected      bool
-	DebugInjected      bool
-	DeadCodeInjected   bool
-	MapImpactInjected  bool
-	CrossRepoInjected  bool
-	PRDraftInjected    bool
-	AgyPinned          bool
+	GeminiRewrites        int
+	OllamaRewrites        int
+	MLXRewrites           int
+	ImplementInjected     bool
+	FableRestored         bool
+	OllamaHostInjected    bool
+	TaskCapInjected       bool
+	HostInjected          bool
+	WatchInjected         bool
+	DebugInjected         bool
+	DeadCodeInjected      bool
+	MapImpactInjected     bool
+	CrossRepoInjected     bool
+	PRDraftInjected       bool
+	AgyPinned             bool
+	TurnLimitDocsInjected bool
 }
 
 // Changed reports whether the routing file was rewritten by any migration.
@@ -798,7 +852,8 @@ func (r UpgradeResult) Changed() bool {
 		r.ImplementInjected || r.FableRestored ||
 		r.OllamaHostInjected || r.TaskCapInjected || r.HostInjected || r.WatchInjected ||
 		r.DebugInjected || r.DeadCodeInjected || r.MapImpactInjected ||
-		r.CrossRepoInjected || r.PRDraftInjected || r.AgyPinned
+		r.CrossRepoInjected || r.PRDraftInjected || r.AgyPinned ||
+		r.TurnLimitDocsInjected
 }
 
 // UpgradeRoutingFile reads routingPath, rewrites gemini:* to agy:default (v0.2),
@@ -841,6 +896,7 @@ func UpgradeRoutingFile(routingPath string) (UpgradeResult, error) {
 	newContent, crossRepo := EnsureCrossRepoRule(newContent)
 	newContent, prDraft := EnsurePRDraftRules(newContent)
 	newContent, pinned := EnsureAgyModelPin(newContent)
+	newContent, turnDocs := EnsureTurnLimitDocs(newContent)
 	// Use content comparison: skip write if nothing changed at all
 	if newContent == string(b) {
 		return UpgradeResult{}, nil
@@ -864,5 +920,6 @@ func UpgradeRoutingFile(routingPath string) (UpgradeResult, error) {
 		DebugInjected: debug, DeadCodeInjected: deadCode,
 		MapImpactInjected: mapImpact, CrossRepoInjected: crossRepo,
 		PRDraftInjected: prDraft, AgyPinned: pinned,
+		TurnLimitDocsInjected: turnDocs,
 	}, nil
 }

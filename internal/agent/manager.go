@@ -2,11 +2,13 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ishaanbatra/styx/internal/activity"
@@ -24,9 +26,31 @@ type DispatchSpec struct {
 	CLI        string // claude | codex | agy
 	Model      string // resolved model id (tier mapping already applied)
 	Message    string
-	Extra      []string // extra CLI options from the brain (e.g. --add-dir)
-	ExtraRoots []string // absolute repo roots attached via --add-dir (cross-repo dispatch)
-	ReadOnly   bool     // true for read-class work; adapters should avoid pre-granted writes
+	Extra      []string      // extra CLI options from the brain (e.g. --add-dir)
+	ExtraRoots []string      // absolute repo roots attached via --add-dir (cross-repo dispatch)
+	ReadOnly   bool          // true for read-class work; adapters should avoid pre-granted writes
+	Timeout    time.Duration // per-dispatch wall-clock backstop override; 0 = manager default
+	Stall      time.Duration // per-dispatch stall override; >0 = limit, <0 = disable, 0 = manager default
+	Detach     *DetachedIO   // non-nil: run detached (survives this process); see DetachedRunner
+}
+
+// DetachedIO routes a dispatch through the DetachedRunner: the subprocess
+// writes its stream to OutputPath, persists its pid via OnStart, and
+// outlives whichever styx process spawned it. AdoptPID (>0) switches the
+// dispatch into watch-only adoption of a prior lifetime's turn.
+type DetachedIO struct {
+	OutputPath   string
+	ErrPath      string
+	OnStart      func(pid int)
+	AdoptPID     int
+	AdoptStarted time.Time
+}
+
+// CLILimits are one CLI's turn limits: a wall-clock backstop and, for
+// streaming CLIs, a no-output stall kill (see Runner for semantics).
+type CLILimits struct {
+	Timeout time.Duration // wall-clock backstop; 0 = fall back to Manager.Timeout
+	Stall   time.Duration // no-output kill; 0 = disabled
 }
 
 // Manager owns a project's agent threads: lazy start, context metering,
@@ -37,16 +61,43 @@ type Manager struct {
 	RunID        string // session run-id; tags budget events
 	Threads      *ThreadStore
 	Adapters     map[string]Adapter
-	Budget       *budget.Tracker                                        // nil ok (tests)
-	Mem          *memory.Store                                          // nil ok; distillations land here
-	Emb          memory.Embedder                                        // nil ok
-	Summarize    func(ctx context.Context, text string) (string, error) // cheap local summarizer
-	ThresholdPct float64                                                // distill when context exceeds this percent of window
-	DistillModel string                                                 // model for distill turns (haiku tier)
-	Timeout      time.Duration
-	OnCompact    func(threadName string)          // REPL shows "thread compacted"; may be nil
-	Logf         func(format string, args ...any) // non-fatal bookkeeping errors; nil ok
-	Board        *activity.Board                  // liveness board for /watch + heartbeat; nil ok
+	Budget       *budget.Tracker                                          // nil ok (tests)
+	Mem          *memory.Store                                            // nil ok; distillations land here
+	Emb          memory.Embedder                                          // nil ok
+	Summarize    func(ctx context.Context, text string) (string, error)   // cheap local summarizer
+	ThresholdPct float64                                                  // distill when context exceeds this percent of window
+	DistillModel string                                                   // model for distill turns (haiku tier)
+	Timeout      time.Duration                                            // wall-clock backstop for CLIs without a Limits entry
+	Limits       map[string]CLILimits                                     // per-CLI turn limits; nil ok
+	FirstEvent   time.Duration                                            // hung-spawn watchdog for streaming CLIs; 0 = disabled
+	OnCompact    func(threadName string)                                  // REPL shows "thread compacted"; may be nil
+	Logf         func(format string, args ...any)                         // non-fatal bookkeeping errors; nil ok
+	Board        *activity.Board                                          // liveness board for /watch + heartbeat; nil ok
+	HostInfo     func(cli, workdir, sessionID string) (HostSession, bool) // host-session sensor (HostSessionFor); nil disables
+
+	wtMu       sync.Mutex // guards the lazy git-layout detection below
+	wtResolved bool       // a definitive answer is cached (probe failures retry)
+	wtRoots    []string   // extra --add-dir roots for edit-risk codex dispatches
+}
+
+// limitsFor resolves one CLI's turn limits, falling back to the legacy
+// single Timeout for CLIs without an entry.
+func (m *Manager) limitsFor(cli string) CLILimits {
+	l := m.Limits[cli]
+	if l.Timeout <= 0 {
+		l.Timeout = m.Timeout
+	}
+	return l
+}
+
+// distillModelFor keeps the claude-tier distill model out of other CLIs'
+// argv: tier names like "haiku" only resolve on the claude CLI, so codex/agy
+// threads distill on their CLI's own default model instead.
+func (m *Manager) distillModelFor(cli string) string {
+	if cli == "claude" {
+		return m.DistillModel
+	}
+	return ""
 }
 
 // BoardLabel namespaces an activity-board key by project so two projects each
@@ -73,26 +124,95 @@ func (m *Manager) Dispatch(ctx context.Context, spec DispatchSpec, onEvent func(
 	}
 	label := BoardLabel(m.ProjectID, name)
 	th := m.Threads.Get(name, spec.CLI)
-	run := &Runner{Adapter: ad, Thread: th, WorkDir: m.Project.Path, Timeout: m.Timeout, OnEvent: onEvent, Board: m.Board, Label: label}
+	limits := m.limitsFor(spec.CLI)
+	if spec.Timeout > 0 {
+		limits.Timeout = spec.Timeout
+	}
+	if spec.Stall > 0 {
+		limits.Stall = spec.Stall
+	} else if spec.Stall < 0 {
+		// This dispatch is legitimately silent mid-run: stall detection off.
+		// The spawn watchdog stays armed (healthy CLIs emit their init event
+		// immediately regardless of how silent the work is) and the wall
+		// clock still backstops it.
+		limits.Stall = 0
+	}
+	var run interface {
+		Send(ctx context.Context, msg, model string, extra []string, readOnly bool) (TurnResult, error)
+	}
+	adopting := false
+	if spec.Detach != nil {
+		adopting = spec.Detach.AdoptPID > 0
+		run = &DetachedRunner{Adapter: ad, Thread: th, WorkDir: m.Project.Path,
+			Timeout: limits.Timeout, StallTimeout: limits.Stall, FirstEventTimeout: m.FirstEvent,
+			OnEvent: onEvent, Board: m.Board, Label: label,
+			OutputPath: spec.Detach.OutputPath, ErrPath: spec.Detach.ErrPath,
+			OnStart:  spec.Detach.OnStart,
+			AdoptPID: spec.Detach.AdoptPID, AdoptStarted: spec.Detach.AdoptStarted}
+	} else {
+		run = &Runner{Adapter: ad, Thread: th, WorkDir: m.Project.Path,
+			Timeout: limits.Timeout, StallTimeout: limits.Stall, FirstEventTimeout: m.FirstEvent,
+			OnEvent: onEvent, Board: m.Board, Label: label}
+	}
 
 	extra := append(append([]string{}, spec.Extra...), addDirArgs(spec.ExtraRoots)...)
+	if spec.CLI == "codex" && !spec.ReadOnly {
+		// Sandbox pre-flight: a linked-worktree (or submodule) project's real
+		// git dir lives outside codex's workspace-write scope — grant it or
+		// the agent's commits silently fail.
+		extra = append(extra, addDirArgs(m.codexSandboxRoots())...)
+	}
 	msg := m.seedMessage(th, ad, spec.Message)
-	res, err := run.Send(ctx, msg, spec.Model, extra, spec.ReadOnly)
 	th.mu.Lock()
-	sid := th.SessionID
+	sidBefore := th.SessionID
 	th.mu.Unlock()
-	if err != nil && sid != "" && ad.SupportsResume() {
-		// Crash recovery: the CLI's session may be gone. Roll back to the last
-		// checkpoint and rebuild from distillation + rolling summary.
-		th.mu.Lock()
-		th.SessionID = ""
-		th.mu.Unlock()
-		msg = m.seedMessage(th, ad, spec.Message)
-		res, err = run.Send(ctx, msg, spec.Model, extra, spec.ReadOnly)
+	res, err := run.Send(ctx, msg, spec.Model, extra, spec.ReadOnly)
+	if err != nil {
+		if te, ok := AsTimeout(err); ok {
+			// Timeouts never silently re-run the task: a stall/deadline kill
+			// leaves real work behind and the session intact — the next
+			// dispatch to this thread resumes it. A hung spawn is one free
+			// retry, but only with evidence that nothing ran: no output seen
+			// before the kill and no session established (output flushed
+			// during the kill grace can land a session id after the watchdog
+			// fires — re-running would resume the killed session and
+			// re-deliver the same message).
+			th.mu.Lock()
+			sidNow := th.SessionID
+			th.mu.Unlock()
+			if !adopting && te.Phase == TimeoutSpawn && !te.SawOutput && sidNow == sidBefore {
+				res, err = run.Send(ctx, msg, spec.Model, extra, spec.ReadOnly)
+			}
+		} else if ctx.Err() == nil && !adopting && !errors.Is(err, ErrWatchDetached) {
+			// Caller cancellation (user interrupt, server shutdown) is not a
+			// crash: the session is intact and resumable — recovery would
+			// clear it and re-run on a dead context.
+			th.mu.Lock()
+			sid := th.SessionID
+			th.mu.Unlock()
+			if sid != "" && ad.SupportsResume() {
+				// Crash recovery: the CLI's session may be gone. Roll back to the last
+				// checkpoint and rebuild from distillation + rolling summary.
+				th.mu.Lock()
+				th.SessionID = ""
+				th.mu.Unlock()
+				msg = m.seedMessage(th, ad, spec.Message)
+				res, err = run.Send(ctx, msg, spec.Model, extra, spec.ReadOnly)
+			}
+		}
+	}
+	if errors.Is(err, ErrWatchDetached) {
+		// The turn is still running — only this watch died. No budget event,
+		// no board Done (the entry stays live for the mirror), no save churn:
+		// the lifetime that observes the real end does the bookkeeping.
+		return TurnResult{}, err
+	}
+	if err == nil {
+		m.senseHost(spec.CLI, th, &res)
 	}
 	m.record(ctx, spec, res, err)
 	if m.Board != nil {
-		m.Board.Done(label, time.Since(start))
+		m.Board.Done(label, time.Since(start), outcomeFor(err))
 	}
 	if err != nil {
 		_ = m.Threads.Save()
@@ -106,6 +226,49 @@ func (m *Manager) Dispatch(ctx context.Context, spec DispatchSpec, onEvent func(
 		return res, fmt.Errorf("save threads: %w", err)
 	}
 	return res, nil
+}
+
+// senseHost adopts the host CLI's own session record after a successful
+// turn: the model it actually used (backfilling results whose dispatch named
+// none) and the real context size/window, replacing styx's drift-prone
+// per-turn token sums — the fix for thread_status percentages that once read
+// >2000%. Best-effort: no sensor or no record leaves the meter's values.
+func (m *Manager) senseHost(cli string, th *Thread, res *TurnResult) {
+	if m.HostInfo == nil {
+		return
+	}
+	th.mu.Lock()
+	sid := th.SessionID
+	th.mu.Unlock()
+	hs, ok := m.HostInfo(cli, m.Project.Path, sid)
+	if !ok {
+		return
+	}
+	if res.Model == "" {
+		res.Model = hs.Model
+	}
+	th.mu.Lock()
+	if hs.ContextTokens > 0 {
+		th.ContextTokens = hs.ContextTokens
+	}
+	if hs.ContextWindow > 0 {
+		th.ContextWindow = hs.ContextWindow
+	}
+	th.mu.Unlock()
+}
+
+// outcomeFor maps a dispatch error to the board's terminal outcome so watch
+// renders failures and timeouts distinctly from real completions.
+func outcomeFor(err error) string {
+	switch {
+	case err == nil:
+		return activity.OutcomeOK
+	default:
+		if _, ok := AsTimeout(err); ok {
+			return activity.OutcomeTimeout
+		}
+		return activity.OutcomeError
+	}
 }
 
 // seedMessage prepares the outbound message according to the thread's state:
@@ -148,11 +311,18 @@ func (m *Manager) record(ctx context.Context, spec DispatchSpec, res TurnResult,
 	kind := ""
 	if sendErr != nil {
 		kind = "other"
+		if _, ok := AsTimeout(sendErr); ok {
+			kind = "timeout"
+		}
+	}
+	model := spec.Model
+	if model == "" {
+		model = res.Model // host-sensed actual model (senseHost); "" if unsensed
 	}
 	if err := m.Budget.Record(ctx, budget.Event{
 		Channel:   spec.CLI,
 		Verb:      "thread",
-		Model:     spec.Model,
+		Model:     model,
 		TokensIn:  res.InputTokens,
 		TokensOut: res.OutputTokens,
 		Success:   sendErr == nil,
@@ -173,16 +343,22 @@ func (m *Manager) maybeDistill(ctx context.Context, th *Thread, ad Adapter) {
 	th.mu.Lock()
 	sid := th.SessionID
 	ctxTokens := th.ContextTokens
+	win := th.ContextWindow // host-sensed; more honest than the adapter's guess
 	th.mu.Unlock()
-	if !ad.SupportsResume() || sid == "" || ad.ContextWindow() <= 0 || m.ThresholdPct <= 0 {
+	if win <= 0 {
+		win = ad.ContextWindow()
+	}
+	if !ad.SupportsResume() || sid == "" || win <= 0 || m.ThresholdPct <= 0 {
 		return
 	}
-	pct := float64(ctxTokens) / float64(ad.ContextWindow()) * 100
+	pct := float64(ctxTokens) / float64(win) * 100
 	if pct < m.ThresholdPct {
 		return
 	}
-	run := &Runner{Adapter: ad, Thread: th, WorkDir: m.Project.Path, Timeout: m.Timeout}
-	res, err := run.Send(ctx, distillPrompt, m.DistillModel, nil, false)
+	lim := m.limitsFor(th.CLI)
+	run := &Runner{Adapter: ad, Thread: th, WorkDir: m.Project.Path,
+		Timeout: lim.Timeout, StallTimeout: lim.Stall, FirstEventTimeout: m.FirstEvent}
+	res, err := run.Send(ctx, distillPrompt, m.distillModelFor(th.CLI), nil, false)
 	if err != nil || res.Text == "" {
 		return // best-effort; the next turn will retry
 	}
@@ -249,6 +425,7 @@ func (m *Manager) StatusLines() []string {
 		cli   string
 		turns int
 		ctx   int
+		win   int // host-sensed window; 0 = use the adapter's
 	}
 	m.Threads.mu.Lock()
 	names := make([]string, 0, len(m.Threads.Threads))
@@ -260,7 +437,7 @@ func (m *Manager) StatusLines() []string {
 	for _, n := range names {
 		th := m.Threads.Threads[n]
 		th.mu.Lock()
-		rows[n] = row{cli: th.CLI, turns: th.Turns, ctx: th.ContextTokens}
+		rows[n] = row{cli: th.CLI, turns: th.Turns, ctx: th.ContextTokens, win: th.ContextWindow}
 		th.mu.Unlock()
 	}
 	m.Threads.mu.Unlock()
@@ -271,6 +448,9 @@ func (m *Manager) StatusLines() []string {
 		win := 200000
 		if ad, ok := m.Adapters[r.cli]; ok && ad.ContextWindow() > 0 {
 			win = ad.ContextWindow()
+		}
+		if r.win > 0 {
+			win = r.win // the host's own number beats the adapter's guess
 		}
 		pct := float64(r.ctx) / float64(win) * 100
 		out = append(out, fmt.Sprintf("%s (%s): %d turns, context %.0f%%", n, r.cli, r.turns, pct))
@@ -308,7 +488,9 @@ func (m *Manager) Handoff(ctx context.Context, threadName string) error {
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("interactive claude: %w", err)
 	}
-	run := &Runner{Adapter: ad, Thread: th, WorkDir: m.Project.Path, Timeout: m.Timeout}
+	lim := m.limitsFor("claude")
+	run := &Runner{Adapter: ad, Thread: th, WorkDir: m.Project.Path,
+		Timeout: lim.Timeout, StallTimeout: lim.Stall, FirstEventTimeout: m.FirstEvent}
 	res, err := run.Send(ctx,
 		"An interactive working session on this thread just ended. Summarize what was likely accomplished and what follow-ups remain, based on this conversation so far.",
 		m.DistillModel, nil, false)

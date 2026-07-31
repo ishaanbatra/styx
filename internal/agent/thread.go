@@ -30,8 +30,61 @@ type Thread struct {
 	Summary          string    `json:"summary,omitempty"`           // rolling summary for non-resume CLIs
 	LastDistillation string    `json:"last_distillation,omitempty"` // checkpoint for restart/recovery
 	ContextTokens    int       `json:"context_tokens"`
+	ContextWindow    int       `json:"context_window,omitempty"` // host-sensed window; 0 = use the adapter's
 	Turns            int       `json:"turns"`
 	UpdatedAt        time.Time `json:"updated_at"`
+}
+
+// ThreadState is a torn-free copy of a thread's scalar fields for readers
+// outside this package (chat, status surfaces).
+type ThreadState struct {
+	Name             string
+	CLI              string
+	SessionID        string
+	Summary          string
+	LastDistillation string
+	ContextTokens    int
+	ContextWindow    int
+	Turns            int
+	UpdatedAt        time.Time
+}
+
+// Snapshot returns the thread's scalar state under its lock.
+func (t *Thread) Snapshot() ThreadState {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return ThreadState{
+		Name: t.Name, CLI: t.CLI, SessionID: t.SessionID,
+		Summary: t.Summary, LastDistillation: t.LastDistillation,
+		ContextTokens: t.ContextTokens, ContextWindow: t.ContextWindow,
+		Turns: t.Turns, UpdatedAt: t.UpdatedAt,
+	}
+}
+
+// Reseed retires the thread's live session, storing the handoff summary the
+// next turn seeds a fresh session from (chat handoff; sibling of the
+// Manager's distill-and-restart, which mutates the same fields internally).
+func (t *Thread) Reseed(summary string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.reseedLocked(summary)
+}
+
+// SwitchCLI re-homes the thread to a different CLI (chat's explicit host
+// switch): the old host's session is retired exactly like Reseed, and the
+// summary seeds the first turn on the new host.
+func (t *Thread) SwitchCLI(cli, summary string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.CLI = cli
+	t.reseedLocked(summary)
+}
+
+func (t *Thread) reseedLocked(summary string) {
+	t.LastDistillation = summary
+	t.SessionID = ""
+	t.ContextTokens = 0
+	t.ContextWindow = 0
 }
 
 // MarshalJSON locks before encoding so ThreadStore.Save (which may run
@@ -86,6 +139,26 @@ func (ts *ThreadStore) Get(name, cli string) *Thread {
 	th := &Thread{Name: name, CLI: cli, UpdatedAt: time.Now()}
 	ts.Threads[name] = th
 	return th
+}
+
+// ThreadAge is one thread's name and last-activity time — the cheap
+// iteration surface for status/banner rendering.
+type ThreadAge struct {
+	Name      string
+	UpdatedAt time.Time
+}
+
+// Ages snapshots every thread's name and update time under the store lock.
+func (ts *ThreadStore) Ages() []ThreadAge {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	out := make([]ThreadAge, 0, len(ts.Threads))
+	for n, th := range ts.Threads {
+		th.mu.Lock()
+		out = append(out, ThreadAge{Name: n, UpdatedAt: th.UpdatedAt})
+		th.mu.Unlock()
+	}
+	return out
 }
 
 // Save writes the store atomically (tmp + rename). ts.mu is held across the

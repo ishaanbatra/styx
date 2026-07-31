@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/ishaanbatra/styx/internal/budget"
@@ -345,8 +344,8 @@ func dispatch(verb string, args []string) error {
 		return cmdShip(context.Background(), a, args)
 	case "grunt", "think", "explain", "summarize", "critique":
 		return cmdOneShot(a, verb, args)
-	case "repl": // classic v0.2 REPL, kept until the conductor reaches parity
-		return cmdREPL(a, args...)
+	case "chat": // host-sticky chat surface (Architecture A, internal/chat)
+		return cmdChat(a, args...)
 	case "launch":
 		return cmdLaunch(a, args...)
 	case "resume":
@@ -357,14 +356,14 @@ func dispatch(verb string, args []string) error {
 		return cmdResume(a, sessionID)
 	}
 	// `styx <repo...>`: if every positional names a resolvable project, launch
-	// the conductor bound to them (first = focus). Otherwise it's a one-shot
-	// utterance.
+	// the conductor bound to them (first = focus). Anything else is not a
+	// verb: the local-brain one-shot died with the classic REPL, so point at
+	// the surfaces that replaced it.
 	tokens := append([]string{verb}, args...)
 	if repos, ok := allReposResolve(tokens); ok {
 		return cmdLaunch(a, repos...)
 	}
-	utterance := strings.TrimSpace(strings.Join(tokens, " "))
-	return cmdBrainTurn(a, utterance)
+	return fmt.Errorf("unknown verb or project %q — talk to styx via `styx chat`, launch the conductor with bare `styx`, or see `styx help` for verbs", verb)
 }
 
 // runLaunchUpdateChecks is deliberately best-effort: cached notice failures
@@ -454,6 +453,9 @@ func ensureFirstRun() error {
 		}
 		if result.TaskCapInjected {
 			logStatus("auto-upgraded routing.toml: seeded [conductor] max_background_tasks = 4")
+		}
+		if result.TurnLimitDocsInjected {
+			logStatus("auto-upgraded routing.toml: documented [budget] per-CLI time-limit knobs (turn_timeout_minutes / stall_minutes)")
 		}
 		if result.HostInjected {
 			logStatus("auto-upgraded routing.toml: seeded [conductor] host = \"claude\"")

@@ -9,7 +9,10 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/mattn/go-isatty"
+
 	"github.com/ishaanbatra/styx/internal/attribution"
+	"github.com/ishaanbatra/styx/internal/banner"
 	"github.com/ishaanbatra/styx/internal/graph"
 	"github.com/ishaanbatra/styx/internal/guidance"
 	"github.com/ishaanbatra/styx/internal/launcher"
@@ -20,8 +23,8 @@ import (
 )
 
 // cmdLaunch is the conductor front door: `styx` / `styx <repos...>`. The
-// first repo (if any) resolves the focus project exactly like the classic
-// REPL's newREPLSession; extra repos are both added to the conductor host
+// first repo (if any) resolves the focus project by registry alias; extra
+// repos are both added to the conductor host
 // session directly (the launcher passes --add-dir per repo) and noted in
 // the guidance so the brain also passes them as the MCP dispatch tool's
 // extra_roots, giving dispatched agent threads the same access.
@@ -98,6 +101,15 @@ func launchConductor(a *app, repos []string, resumeSession *string) error {
 		extras = append(extras, ep.Path)
 		fmt.Fprintf(&extraNote, "- %s: %s (pass in dispatch extra_roots to give threads access)\n", ep.Name, ep.Path)
 		graphProjects = append(graphProjects, ep)
+	}
+	// The welcome dashboard belongs to the conductor front door (the spec'd
+	// interactive surface); it prints before any status narration so the
+	// cards sit at the top of the scrollback once the host owns the TTY.
+	if isatty.IsTerminal(os.Stdout.Fd()) {
+		for _, line := range banner.Render(launchBannerInfo(a.routing.Tiers, a.routing.Brain.Model, graphProjects), bannerWidth(), true) {
+			fmt.Println(line)
+		}
+		fmt.Println()
 	}
 	if bin, ok := graph.Available(); ok {
 		ensureGraphsFresh(bin, graphProjects) // background; dies with the session
@@ -198,7 +210,7 @@ func ensureInteractiveTTY() error {
 	return fmt.Errorf("the conductor needs an interactive terminal (stdin is not a TTY); use a verb like `styx research` or `styx \"<task>\"` for scripted runs")
 }
 
-// resolveLaunchTarget mirrors newREPLSession's seed resolution (repl.go): an
+// resolveLaunchTarget: an
 // explicit first repo resolves by alias; with none given, fall back to the
 // global --project/--dir/cwd resolution so bare `styx` still targets the
 // current directory's repo rather than erroring on an empty spec.

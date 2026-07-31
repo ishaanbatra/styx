@@ -91,7 +91,7 @@ func cmdDoctor(args []string) error {
 	required := requiredOllamaModels(r)
 	tags, err := fetchOllamaTags(r.Ollama.Host)
 	if err != nil {
-		fmt.Printf("x ollama unreachable: %v (REPL will degrade to ask-the-user routing)\n", err)
+		fmt.Printf("x ollama unreachable: %v (chat summaries and memory recall degrade)\n", err)
 		return reportDoctor(false)
 	}
 	missing := ollamaModelsMissing(tags, required)

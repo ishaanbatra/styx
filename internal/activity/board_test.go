@@ -30,7 +30,7 @@ func TestBoardRecordAndSnapshot(t *testing.T) {
 func TestBoardDone(t *testing.T) {
 	b := NewBoard()
 	b.Record("claude", "Bash: go build")
-	b.Done("claude", 3*time.Minute)
+	b.Done("claude", 3*time.Minute, OutcomeOK)
 	snap := b.Snapshot()
 	if !snap[0].Done || snap[0].Elapsed != 3*time.Minute {
 		t.Fatalf("done not recorded: %+v", snap[0])

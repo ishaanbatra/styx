@@ -41,6 +41,9 @@ func cmdUpgrade() error {
 	if result.TaskCapInjected {
 		fmt.Println("Seeded [conductor] max_background_tasks = 4.")
 	}
+	if result.TurnLimitDocsInjected {
+		fmt.Println("Documented [budget] per-CLI time-limit knobs (turn_timeout_minutes / stall_minutes).")
+	}
 	if result.HostInjected {
 		fmt.Println("Seeded [conductor] host = \"claude\".")
 	}

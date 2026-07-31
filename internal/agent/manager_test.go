@@ -197,6 +197,24 @@ func TestDispatchDistillsAtThreshold(t *testing.T) {
 	}
 }
 
+func TestDistillModelFor(t *testing.T) {
+	m := &Manager{DistillModel: "haiku"}
+	tests := []struct {
+		cli, want string
+	}{
+		{"claude", "haiku"},
+		{"codex", ""}, // claude tier names don't resolve on other CLIs
+		{"agy", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.cli, func(t *testing.T) {
+			if got := m.distillModelFor(tt.cli); got != tt.want {
+				t.Errorf("distillModelFor(%q) = %q, want %q", tt.cli, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestDispatchRecoversFromDeadSession(t *testing.T) {
 	t.Setenv("FAKEAGENT_FAIL_RESUME", "1")
 	f := newManagerFixture(t, 200000)

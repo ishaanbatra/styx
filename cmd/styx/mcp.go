@@ -638,9 +638,34 @@ func cmdMCP(a *app, args []string) error {
 		logStatus("task state dir unavailable: %v", err)
 	} else {
 		d.reg.dir = dir
-		if orphans := adoptOrphanedTaskFiles(dir, 7*24*time.Hour); len(orphans) > 0 {
-			d.reg.adoptOrphans(orphans)
-			logStatus("%d background task(s) from a previous session were lost — collect reports them", len(orphans))
+		if adopted := adoptOrphanedTaskFiles(dir, 7*24*time.Hour); len(adopted) > 0 {
+			var passive []taskFile
+			live, lost, kept := 0, 0, 0
+			for _, tf := range adopted {
+				if tf.State == taskRunning && tf.PID > 0 {
+					live++
+					d.adoptRunningTask(tf) // still running (or recoverable): re-attach the watch
+					continue
+				}
+				passive = append(passive, tf)
+				if tf.State == taskOrphaned {
+					lost++ // genuinely lost; the flip explains it in Err
+				} else {
+					kept++ // timeout/error/done payloads persist — not a loss
+				}
+			}
+			d.reg.adoptOrphans(passive)
+			var parts []string
+			if live > 0 {
+				parts = append(parts, fmt.Sprintf("%d re-adopted live", live))
+			}
+			if kept > 0 {
+				parts = append(parts, fmt.Sprintf("%d finished task(s) preserved", kept))
+			}
+			if lost > 0 {
+				parts = append(parts, fmt.Sprintf("%d lost", lost))
+			}
+			logStatus("background tasks from a previous session: %s — collect reports them", strings.Join(parts, ", "))
 		}
 	}
 	tools := withBackgroundStatus(append(mcpTools(a), conductorTools(d)...), d.reg)
@@ -656,6 +681,10 @@ func cmdMCP(a *app, args []string) error {
 	os.Stdout = os.Stderr
 	defer func() { os.Stdout = protocolOut }()
 	err := srv.Serve(ctx, os.Stdin, protocolOut)
+	// Detach the watches BEFORE removing the mirror: cancelling first lets
+	// in-flight runFns return ErrWatchDetached (no outcome rows, no board
+	// Done frames) instead of racing a post-removal mirror rewrite.
+	cancel()
 	// Remove the watch mirror file on shutdown (mirrors the REPL's identical
 	// cleanup) so a later `styx watch` shows the "no live activity" nudge
 	// instead of this server's stale final frame.

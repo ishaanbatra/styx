@@ -1,6 +1,9 @@
 package agent
 
-import "testing"
+import (
+	"reflect"
+	"testing"
+)
 
 func TestParseClaudeEvent(t *testing.T) {
 	tests := []struct {
@@ -32,6 +35,13 @@ func TestParseClaudeEvent(t *testing.T) {
 			line: `{"type":"result","subtype":"error_during_execution","result":"boom","is_error":true,"usage":{"input_tokens":1,"output_tokens":1}}`,
 			want: Event{Type: EventResult, Text: "boom", InputTokens: 1, OutputTokens: 1, IsError: true},
 			ok:   true,
+		},
+		{
+			name: "result with permission denials",
+			line: `{"type":"result","subtype":"success","result":"partial","session_id":"abc-123","permission_denials":[{"tool_name":"Bash","tool_use_id":"tu-1","tool_input":{"command":"rm -rf build"}},{"tool_name":"Write","tool_input":{"file_path":"main.go"}}]}`,
+			want: Event{Type: EventResult, Text: "partial", SessionID: "abc-123",
+				Denials: []Denial{{Tool: "Bash", Target: "rm -rf build"}, {Tool: "Write", Target: "main.go"}}},
+			ok: true,
 		},
 		{
 			name: "other system event ignored",
@@ -71,7 +81,7 @@ func TestParseClaudeEvent(t *testing.T) {
 			if !ok {
 				return
 			}
-			if got != tt.want {
+			if !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("event = %+v, want %+v", got, tt.want)
 			}
 		})
@@ -102,7 +112,7 @@ func TestParseCodexEvent(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			got, ok := ParseCodexEvent([]byte(tc.line))
-			if ok != tc.ok || got != tc.want {
+			if ok != tc.ok || !reflect.DeepEqual(got, tc.want) {
 				t.Fatalf("got %+v ok=%v, want %+v ok=%v", got, ok, tc.want, tc.ok)
 			}
 		})
@@ -141,7 +151,7 @@ func TestParseCodexToolEvent(t *testing.T) {
 			if ok != tt.ok {
 				t.Fatalf("ok = %v, want %v", ok, tt.ok)
 			}
-			if ok && got != tt.want {
+			if ok && !reflect.DeepEqual(got, tt.want) {
 				t.Fatalf("got %+v, want %+v", got, tt.want)
 			}
 		})

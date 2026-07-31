@@ -2,15 +2,20 @@ package main
 
 // Background task registry for conductor dispatches (B1, spec
 // docs/superpowers/specs/2026-07-07-styx-async-dispatch-design.md).
-// In-memory, mutex-guarded; goroutines derive from the MCP server's root
-// context so background work lives and dies with the `styx mcp` process —
-// no daemons. State files under ~/.config/styx/state/tasks/ mirror each
-// task for crash honesty (orphan reporting), never for resumption.
+// In-memory, mutex-guarded; WATCH goroutines derive from the MCP server's
+// root context and die with it, but the agent subprocesses themselves run
+// detached (agent.DetachedRunner) and survive it — no daemons, just
+// orphan-adoptable children. State files under ~/.config/styx/state/tasks/
+// carry each task's full collect payload plus the detached adoption seed
+// (pid, output file), so a restarted server re-adopts live turns and
+// recovers finished ones; only work that never produced anything is
+// reported lost.
 
 import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -25,41 +30,51 @@ import (
 	"github.com/ishaanbatra/styx/internal/pipeline"
 )
 
-// Task states. queued|running are "live"; done|error|orphaned are terminal
-// and stay visible until claimed via collect.
+// Task states. queued|running are "live"; done|error|timeout|orphaned are
+// terminal and stay visible until claimed via collect. timeout is distinct
+// from error because its recovery differs: the agent's session survives a
+// timeout kill, so dispatching to the same thread resumes the work.
 const (
 	taskQueued   = "queued"
 	taskRunning  = "running"
 	taskDone     = "done"
 	taskError    = "error"
+	taskTimeout  = "timeout"
 	taskOrphaned = "orphaned"
 )
 
 // taskSpec is what the registry needs about a dispatch for ordering rules
 // and status rendering.
 type taskSpec struct {
-	Project   string // registry alias as passed ("" = launch-dir project)
-	ProjectID string // resolved stable project id (ordering key)
-	Thread    string // resolved thread name (cli-defaulted)
-	CLI       string
-	Model     string
-	Risk      string // read | edit (ship is rejected at spawn)
+	Project    string // registry alias as passed ("" = launch-dir project)
+	ProjectID  string // resolved stable project id (ordering key)
+	Thread     string // resolved thread name (cli-defaulted)
+	CLI        string
+	Model      string
+	Risk       string // read | edit (ship is rejected at spawn)
+	Signals    string // routing signals of the message; persisted so an adopted completion's outcome row keeps them
+	Background bool   // true = background:true dispatch; persisted so adopted outcome rows keep the flag
 }
 
 // bgTask is one background dispatch. Fields are guarded by the registry
 // mutex; Get/Snapshot hand out copies.
 type bgTask struct {
-	ID           string // t1, t2, … monotonic within a server lifetime (o<n> for adopted orphans)
-	RunID        string // collision-free id used for the state file name
-	Spec         taskSpec
-	State        string
-	QueuedBehind string // blocking task id ("" = waiting on capacity, or not queued)
-	Created      time.Time
-	Started      time.Time
-	Finished     time.Time
-	Result       map[string]any
-	Err          string
-	Claimed      bool
+	ID               string // t1, t2, … monotonic within a server lifetime (o<n> for adopted orphans)
+	RunID            string // collision-free id used for the state file name
+	Spec             taskSpec
+	State            string
+	QueuedBehind     string // blocking task id ("" = waiting on capacity, or not queued)
+	Created          time.Time
+	Started          time.Time
+	Finished         time.Time
+	Result           map[string]any
+	Err              string
+	TimeoutPhase     string // spawn|stall|deadline when State is timeout; keys the collect note
+	TimeoutSawOutput bool   // output was seen before the kill completed (spawn evidence)
+	PID              int    // detached subprocess pid; the adoption seed after a restart
+	Output           string // detached stdout stream file
+	Stderr           string // detached stderr file
+	Claimed          bool
 
 	run func(context.Context, string) (map[string]any, error)
 }
@@ -79,11 +94,12 @@ type taskRegistry struct {
 	memoryStalled bool // true after this Critical-pressure episode was narrated
 }
 
-// newTaskRegistry builds a registry. Goroutines derive from rootCtx — the
-// server's root context, NOT any tool call's — so tasks survive the spawning
-// call returning and die when the server dies. board (nil ok) is the shared
-// conductor liveness board the piggyback status line reads each task's last
-// action from.
+// newTaskRegistry builds a registry. Run goroutines derive from rootCtx —
+// the server's root context, NOT any tool call's — so tasks survive the
+// spawning call returning; when the server dies only the WATCHES die
+// (ErrWatchDetached), the detached subprocesses keep running. board (nil ok)
+// is the shared conductor liveness board the piggyback status line reads
+// each task's last action from.
 func newTaskRegistry(rootCtx context.Context, limit int, board *activity.Board, levels ...func() memguard.Level) *taskRegistry {
 	if limit <= 0 {
 		limit = 4
@@ -203,11 +219,24 @@ func (r *taskRegistry) execute(t *bgTask) {
 	res, err := t.run(r.rootCtx, t.ID)
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if errors.Is(err, agent.ErrWatchDetached) {
+		// The WATCH died (server shutting down), not the turn: the detached
+		// subprocess keeps running. Leave the task running on disk — its pid
+		// and output file are the next lifetime's adoption seed.
+		logStatus("task %s watch detached — the turn keeps running; a restarted styx mcp re-adopts it", t.ID)
+		r.persistLocked(t)
+		return
+	}
 	t.Finished = time.Now()
 	if err != nil {
 		t.State = taskError
 		t.Err = err.Error()
-		logStatus("task %s failed: %v", t.ID, err)
+		if te, ok := agent.AsTimeout(err); ok {
+			t.State = taskTimeout
+			t.TimeoutPhase = string(te.Phase)
+			t.TimeoutSawOutput = te.SawOutput
+		}
+		logStatus("task %s %s: %v", t.ID, t.State, err)
 	} else {
 		t.State = taskDone
 		t.Result = res
@@ -363,24 +392,35 @@ func (r *taskRegistry) persistLocked(t *bgTask) {
 	writeTaskFile(r.dir, t)
 }
 
-// taskFile is the JSON state mirror of one task. It exists for crash honesty
-// — orphan reporting after a dead server — never for resumption: results are
-// in-memory only, so an uncollected finish is a reported loss.
+// taskFile is the JSON state mirror of one task: the full collect payload
+// (result, error, timeout phase/evidence) plus the detached adoption seed
+// (pid, stream files, signals, background flag, owner pid), enabling result
+// recovery and live re-adoption after a restart. Only never-started work is
+// a reported loss.
 type taskFile struct {
-	RunID     string    `json:"run_id"`
-	ID        string    `json:"id"`
-	State     string    `json:"state"`
-	Project   string    `json:"project"`
-	ProjectID string    `json:"project_id"`
-	Thread    string    `json:"thread"`
-	CLI       string    `json:"cli"`
-	Model     string    `json:"model"`
-	Risk      string    `json:"risk"`
-	Created   time.Time `json:"created"`
-	Started   time.Time `json:"started,omitempty"`
-	Finished  time.Time `json:"finished,omitempty"`
-	Err       string    `json:"error,omitempty"`
-	Claimed   bool      `json:"claimed"`
+	RunID            string         `json:"run_id"`
+	ID               string         `json:"id"`
+	State            string         `json:"state"`
+	Project          string         `json:"project"`
+	ProjectID        string         `json:"project_id"`
+	Thread           string         `json:"thread"`
+	CLI              string         `json:"cli"`
+	Model            string         `json:"model"`
+	Risk             string         `json:"risk"`
+	Created          time.Time      `json:"created"`
+	Started          time.Time      `json:"started,omitempty"`
+	Finished         time.Time      `json:"finished,omitempty"`
+	Err              string         `json:"error,omitempty"`
+	TimeoutPhase     string         `json:"timeout_phase,omitempty"`
+	TimeoutSawOutput bool           `json:"timeout_saw_output,omitempty"`
+	PID              int            `json:"pid,omitempty"`
+	OwnerPID         int            `json:"owner_pid,omitempty"`
+	Background       bool           `json:"background,omitempty"`
+	Output           string         `json:"output,omitempty"`
+	Stderr           string         `json:"stderr,omitempty"`
+	Signals          string         `json:"signals,omitempty"`
+	Result           map[string]any `json:"result,omitempty"`
+	Claimed          bool           `json:"claimed"`
 }
 
 // writeTaskFile mirrors one task to <dir>/<run-id>.json (atomic tmp+rename).
@@ -389,9 +429,12 @@ func writeTaskFile(dir string, t *bgTask) {
 	tf := taskFile{
 		RunID: t.RunID, ID: t.ID, State: t.State,
 		Project: t.Spec.Project, ProjectID: t.Spec.ProjectID, Thread: t.Spec.Thread,
-		CLI: t.Spec.CLI, Model: t.Spec.Model, Risk: t.Spec.Risk,
+		CLI: t.Spec.CLI, Model: t.Spec.Model, Risk: t.Spec.Risk, Signals: t.Spec.Signals,
 		Created: t.Created, Started: t.Started, Finished: t.Finished,
-		Err: t.Err, Claimed: t.Claimed,
+		Err: t.Err, TimeoutPhase: t.TimeoutPhase, TimeoutSawOutput: t.TimeoutSawOutput,
+		PID: t.PID, Output: t.Output, Stderr: t.Stderr, Result: t.Result,
+		OwnerPID: os.Getpid(), Background: t.Spec.Background,
+		Claimed: t.Claimed,
 	}
 	b, err := json.MarshalIndent(tf, "", "  ")
 	if err != nil {
@@ -409,11 +452,14 @@ func writeTaskFile(dir string, t *bgTask) {
 	}
 }
 
-// adoptOrphanedTaskFiles scans dir at server start: every UNCLAIMED file from
-// a previous lifetime — whatever its state — is a loss (queued/running died
-// with the server; done/error results lived only in that server's memory).
-// Each is flipped to orphaned on disk and returned for adoption. Claimed
-// files finished more than maxClaimedAge ago are pruned. Best-effort
+// adoptOrphanedTaskFiles scans dir at server start. Files owned by another
+// LIVE styx mcp (owner_pid probe) are left entirely alone — adopting them
+// would double-supervise one turn. Reconstructible unclaimed files survive
+// as themselves (timeout/error/done-with-result/running-with-pid); only
+// genuinely lost states — queued, running without a pid, done without a
+// persisted result — flip to orphaned on disk. Everything unclaimed (and
+// unowned) is returned for adoption. Claimed files finished more than
+// maxClaimedAge ago are pruned along with their stream files. Best-effort
 // throughout: unreadable files are narrated and skipped.
 //
 // Deviation from the task brief: the brief's on-disk orphan-flip write
@@ -449,10 +495,34 @@ func adoptOrphanedTaskFiles(dir string, maxClaimedAge time.Duration) []taskFile 
 		}
 		if tf.Claimed {
 			if !tf.Finished.IsZero() && time.Since(tf.Finished) > maxClaimedAge {
-				if err := os.Remove(path); err != nil {
-					logStatus("task prune %s: %v", e.Name(), err)
+				for _, p := range []string{path, tf.Output, tf.Stderr} {
+					if p == "" {
+						continue
+					}
+					if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+						logStatus("task prune %s: %v", filepath.Base(p), err)
+					}
 				}
 			}
+			continue
+		}
+		if tf.OwnerPID > 0 && tf.OwnerPID != os.Getpid() && agent.PIDAlive(tf.OwnerPID) {
+			// Another live styx mcp owns this task (two hosts, one state
+			// dir): adopting it would give two watchers kill authority over
+			// one turn and double-record its outcome. Leave it entirely
+			// alone.
+			continue
+		}
+		// Fully-reconstructible tasks survive the restart as themselves:
+		// their entire collect payload — or, for running detached tasks, the
+		// adoption seed (pid + output file) — is on disk. Only genuinely
+		// lost states flip to orphaned below.
+		switch {
+		case tf.State == taskTimeout, // state, error, phase all persisted
+			tf.State == taskError,                    // the error string IS the payload
+			tf.State == taskDone && tf.Result != nil, // detached results persist
+			tf.State == taskRunning && tf.PID > 0:    // live (or recoverable) detached turn
+			orphans = append(orphans, tf)
 			continue
 		}
 		prior := tf.State
@@ -476,23 +546,83 @@ func adoptOrphanedTaskFiles(dir string, maxClaimedAge time.Duration) []taskFile 
 	return orphans
 }
 
-// adoptOrphans inserts prior-lifetime orphans as o1, o2, … entries so
-// collect and the piggyback line report them. Claiming persists to their
+// adoptOrphans inserts prior-lifetime tasks as o1, o2, … entries so collect
+// and the piggyback line report them: orphan-flipped losses stay orphaned,
+// timeout tasks keep their state and phase. Claiming persists to their
 // original run-id file.
 func (r *taskRegistry) adoptOrphans(files []taskFile) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for i, tf := range files {
-		id := fmt.Sprintf("o%d", i+1)
+	for _, tf := range files {
+		id := fmt.Sprintf("o%d", len(r.order)+1) // shared numbering with adoptRunning
 		t := &bgTask{
 			ID: id, RunID: tf.RunID,
 			Spec: taskSpec{Project: tf.Project, ProjectID: tf.ProjectID, Thread: tf.Thread,
-				CLI: tf.CLI, Model: tf.Model, Risk: tf.Risk},
-			State: taskOrphaned, Created: tf.Created, Started: tf.Started,
-			Finished: tf.Finished, Err: tf.Err,
+				CLI: tf.CLI, Model: tf.Model, Risk: tf.Risk, Signals: tf.Signals, Background: tf.Background},
+			State: tf.State, Created: tf.Created, Started: tf.Started,
+			Finished: tf.Finished, Err: tf.Err, Result: tf.Result,
+			TimeoutPhase: tf.TimeoutPhase, TimeoutSawOutput: tf.TimeoutSawOutput,
+			PID: tf.PID, Output: tf.Output, Stderr: tf.Stderr,
 		}
 		r.tasks[id] = t
 		r.order = append(r.order, id)
+	}
+}
+
+// adoptRunning inserts one prior-lifetime detached task as a RUNNING o<n>
+// entry and starts its adopt-watch run fn immediately — the subprocess is
+// already consuming its resources, so it bypasses queueing and the cap. The
+// run fn (built by the caller with the manager machinery) watches the pid +
+// output file to a terminal state; a dead pid resolves instantly to the
+// recovered result or a died-without-result error.
+func (r *taskRegistry) adoptRunning(tf taskFile, run func(context.Context, string) (map[string]any, error)) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	id := fmt.Sprintf("o%d", len(r.order)+1) // shared numbering with adoptOrphans
+	t := &bgTask{
+		ID: id, RunID: tf.RunID,
+		Spec: taskSpec{Project: tf.Project, ProjectID: tf.ProjectID, Thread: tf.Thread,
+			CLI: tf.CLI, Model: tf.Model, Risk: tf.Risk, Signals: tf.Signals, Background: tf.Background},
+		State: taskRunning, Created: tf.Created, Started: tf.Started,
+		PID: tf.PID, Output: tf.Output, Stderr: tf.Stderr,
+		run: run,
+	}
+	r.tasks[id] = t
+	r.order = append(r.order, id)
+	logStatus("task %s re-adopted from a previous session (%s, thread %s, pid %d)", id, tf.CLI, tf.Thread, tf.PID)
+	go r.execute(t)
+	return id
+}
+
+// setPID persists a freshly-spawned detached subprocess's pid — the adoption
+// seed a later lifetime needs.
+func (r *taskRegistry) setPID(id string, pid int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if t, ok := r.tasks[id]; ok {
+		t.PID = pid
+		r.persistLocked(t)
+	}
+}
+
+// detachIO builds the detached-IO wiring for one task: stream files named by
+// the task's run id in the state dir, and a pid hook persisting the adoption
+// seed. Nil when persistence is disabled (unit tests) — the dispatch then
+// runs attached, exactly as before detachment existed.
+func (r *taskRegistry) detachIO(id string) *agent.DetachedIO {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	t, ok := r.tasks[id]
+	if !ok || r.dir == "" {
+		return nil
+	}
+	t.Output = filepath.Join(r.dir, t.RunID+".out.jsonl")
+	t.Stderr = filepath.Join(r.dir, t.RunID+".err.log")
+	r.persistLocked(t)
+	return &agent.DetachedIO{
+		OutputPath: t.Output,
+		ErrPath:    t.Stderr,
+		OnStart:    func(pid int) { r.setPID(id, pid) },
 	}
 }
 
