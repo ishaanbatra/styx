@@ -33,7 +33,6 @@ import (
 	"github.com/ishaanbatra/styx/internal/pipeline"
 	"github.com/ishaanbatra/styx/internal/project"
 	"github.com/ishaanbatra/styx/internal/shipgate"
-	"github.com/ishaanbatra/styx/internal/signals"
 	"github.com/ishaanbatra/styx/internal/target"
 )
 
@@ -334,54 +333,19 @@ func registeredProjectNames() string {
 	return strings.Join(names, ", ")
 }
 
-// dispatchSignals tags the dispatch message with routing signals for the
-// outcome row (comma-joined). The conductor picks the cli explicitly, so the
-// signals are recorded for learning, not for routing.
-func dispatchSignals(message string) string {
-	return strings.Join(signals.Extract("dispatch", []string{message}, config.Project{}), ",")
-}
-
-// outcomeErrKind classifies a completed command's error for the outcome row:
-// the channel's classified kind when available, else "other". "" on success.
-func outcomeErrKind(err error) string {
-	if err == nil {
-		return ""
-	}
-	var ce *channel.ClassifiedError
-	if errors.As(err, &ce) {
-		return string(ce.Kind)
-	}
-	return "other"
-}
-
-// dispatchMeta carries what finishDispatch needs to append an outcome row
-// and shape the result map — the post-dispatch bookkeeping shared by the
-// synchronous handler and background task completions.
+// dispatchMeta carries what finishDispatch needs to shape the result map —
+// shared by the synchronous handler and background task completions.
 type dispatchMeta struct {
-	ProjectID  string
-	Thread     string
-	CLI        string
-	Model      string
-	Risk       string
-	Signals    string
-	TaskID     string // "" for sync dispatches
-	Background bool
-	Start      time.Time
+	Thread string
+	CLI    string
+	Model  string
+	Start  time.Time
 }
 
-// finishDispatch appends the outcome row (success and failure alike; record
-// errors are narrated, never fail the dispatch — budget events are already
-// recorded inside Manager.Dispatch) and shapes the dispatch result map.
-func (d *conductorDeps) finishDispatch(ctx context.Context, meta dispatchMeta, res agent.TurnResult, dispatchErr error) (map[string]any, error) {
+// finishDispatch shapes the dispatch result map. Usage is already recorded
+// inside Manager.Dispatch, so there is no bookkeeping left to do here.
+func finishDispatch(meta dispatchMeta, res agent.TurnResult, dispatchErr error) (map[string]any, error) {
 	durS := math.Round(time.Since(meta.Start).Seconds()*10) / 10
-	if rerr := d.a.tracker.RecordOutcome(ctx, budget.Outcome{
-		Project: meta.ProjectID, Thread: meta.Thread, TaskID: meta.TaskID,
-		CLI: meta.CLI, Model: meta.Model, Signals: meta.Signals, Risk: meta.Risk,
-		DurationS: durS, TokensIn: res.InputTokens, TokensOut: res.OutputTokens,
-		ErrorKind: outcomeErrKind(dispatchErr), Background: meta.Background,
-	}); rerr != nil {
-		logStatus("outcome record (%s) failed: %v", meta.CLI, rerr)
-	}
 	if dispatchErr != nil {
 		return nil, fmt.Errorf("dispatch %s: %w", meta.CLI, dispatchErr)
 	}
@@ -604,14 +568,6 @@ func conductorToolsWithHeartbeatInterval(d *conductorDeps, heartbeatInterval tim
 					}); rerr != nil {
 						logStatus("budget record (%s one-shot) failed: %v", in.CLI, rerr)
 					}
-					if rerr := d.a.tracker.RecordOutcome(ctx, budget.Outcome{
-						CLI: in.CLI, Model: model, Signals: dispatchSignals(in.Message),
-						Risk: in.Risk, DurationS: math.Round(time.Since(start).Seconds()*10) / 10,
-						TokensIn: resp.EstTokensIn, TokensOut: resp.EstTokensOut,
-						ErrorKind: outcomeErrKind(err),
-					}); rerr != nil {
-						logStatus("outcome record (%s one-shot) failed: %v", in.CLI, rerr)
-					}
 					if err != nil {
 						return nil, fmt.Errorf("%s dispatch: %w", in.CLI, err)
 					}
@@ -630,29 +586,22 @@ func conductorToolsWithHeartbeatInterval(d *conductorDeps, heartbeatInterval tim
 				if thread == "" {
 					thread = in.CLI
 				}
-				meta := dispatchMeta{
-					ProjectID: m.mgr.ProjectID, Thread: thread, CLI: in.CLI,
-					Model: model, Risk: in.Risk, Signals: dispatchSignals(in.Message),
-					Start: start,
-				}
+				meta := dispatchMeta{Thread: thread, CLI: in.CLI, Model: model, Start: start}
 				spec := agent.DispatchSpec{
 					Thread: in.Thread, CLI: in.CLI, Model: model,
 					Message: attributedMessage(in.Message, in.Risk), ExtraRoots: in.ExtraRoots,
 					ReadOnly: in.Risk == "read",
 				}
 				if in.Background {
-					runFn := func(bctx context.Context, id string) (map[string]any, error) {
+					runFn := func(bctx context.Context, _ string) (map[string]any, error) {
 						// bctx is the server's root context: the task survives
 						// this tool call returning and dies with the server.
 						// The mechanical pulse mirrors mid-run; these brackets
 						// keep the start/end frames prompt.
-						bmeta := meta
-						bmeta.Background = true
-						bmeta.TaskID = id
 						d.mirrorNow()
 						res, derr := m.mgr.Dispatch(bctx, spec, nil)
 						d.mirrorNow()
-						return d.finishDispatch(bctx, bmeta, res, derr)
+						return finishDispatch(meta, res, derr)
 					}
 					id, state := d.reg.Spawn(taskSpec{
 						Project: in.Project, ProjectID: m.mgr.ProjectID, Thread: thread,
@@ -669,13 +618,11 @@ func conductorToolsWithHeartbeatInterval(d *conductorDeps, heartbeatInterval tim
 				if d.reg == nil {
 					return nil, fmt.Errorf("dispatch unavailable (no task registry)")
 				}
-				runFn := func(bctx context.Context, id string) (map[string]any, error) {
-					ameta := meta
-					ameta.TaskID = id
+				runFn := func(bctx context.Context, _ string) (map[string]any, error) {
 					d.mirrorNow()
 					res, derr := m.mgr.Dispatch(bctx, spec, nil)
 					d.mirrorNow()
-					return d.finishDispatch(bctx, ameta, res, derr)
+					return finishDispatch(meta, res, derr)
 				}
 				id, _ := d.reg.Spawn(taskSpec{
 					Project: in.Project, ProjectID: m.mgr.ProjectID, Thread: thread,
@@ -825,34 +772,6 @@ func conductorToolsWithHeartbeatInterval(d *conductorDeps, heartbeatInterval tim
 					"pr_url":          run.PRURL,
 					"metadata_errors": append([]string{}, run.MetadataErrors...),
 				}, nil
-			},
-		},
-		{
-			Name: "rate_dispatch",
-			Description: "Rate a recent dispatch outcome as notably good or bad (feeds styx learn). " +
-				"Rate only notable outcomes — not every dispatch.",
-			InputSchema: map[string]any{"type": "object", "properties": map[string]any{
-				"thread_or_task": map[string]any{"type": "string", "description": "thread name or background task id; the most recent matching outcome is rated"},
-				"ok":             map[string]any{"type": "boolean", "description": "true = notably good, false = notably bad"},
-				"note":           map[string]any{"type": "string", "description": "one line on why (optional)"},
-			}, "required": []string{"thread_or_task", "ok"}},
-			Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
-				var in struct {
-					ThreadOrTask string `json:"thread_or_task"`
-					OK           bool   `json:"ok"`
-					Note         string `json:"note"`
-				}
-				if err := json.Unmarshal(raw, &in); err != nil {
-					return nil, fmt.Errorf("rate_dispatch args: %w", err)
-				}
-				if in.ThreadOrTask == "" {
-					return nil, fmt.Errorf("thread_or_task is required")
-				}
-				id, err := d.a.tracker.RateOutcome(ctx, in.ThreadOrTask, in.OK, in.Note)
-				if err != nil {
-					return nil, err
-				}
-				return map[string]any{"rated": true, "outcome_id": id, "target": in.ThreadOrTask}, nil
 			},
 		},
 		{
@@ -1050,24 +969,18 @@ func conductorToolsWithHeartbeatInterval(d *conductorDeps, heartbeatInterval tim
 					if thread == "" {
 						thread = tin.CLI
 					}
-					meta := dispatchMeta{
-						ProjectID: m.mgr.ProjectID, Thread: thread, CLI: tin.CLI,
-						Model: model, Risk: tin.Risk, Signals: dispatchSignals(tin.Message),
-						Start: time.Now(),
-					}
+					meta := dispatchMeta{Thread: thread, CLI: tin.CLI, Model: model, Start: time.Now()}
 					spec := agent.DispatchSpec{
 						Thread: tin.Thread, CLI: tin.CLI, Model: model,
 						Message: attributedMessage(tin.Message, tin.Risk), ExtraRoots: tin.ExtraRoots,
 						ReadOnly: tin.Risk == "read",
 					}
 					mgr := m.mgr
-					runFn := func(bctx context.Context, id string) (map[string]any, error) {
-						ameta := meta
-						ameta.TaskID = id
+					runFn := func(bctx context.Context, _ string) (map[string]any, error) {
 						d.mirrorNow()
 						res, derr := mgr.Dispatch(bctx, spec, nil)
 						d.mirrorNow()
-						return d.finishDispatch(bctx, ameta, res, derr)
+						return finishDispatch(meta, res, derr)
 					}
 					id, _ := d.reg.Spawn(taskSpec{
 						Project: tin.Project, ProjectID: m.mgr.ProjectID, Thread: thread,

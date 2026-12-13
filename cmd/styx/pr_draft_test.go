@@ -109,40 +109,12 @@ func TestDraftPullRequestFallsBackAndRecordsAttempts(t *testing.T) {
 	if got, err := tracker.ModelCount(context.Background(), "claude", "haiku", time.Hour); err != nil || got != 2 {
 		t.Fatalf("cloud usage count = %d, err=%v", got, err)
 	}
-	outcomes, err := tracker.OutcomesSince(context.Background(), time.Time{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(outcomes) != 4 {
-		t.Fatalf("outcomes = %d, want 4: %+v", len(outcomes), outcomes)
-	}
-	var invalid, escalated int
-	for _, outcome := range outcomes {
-		if !strings.Contains(outcome.Signals, "clerical") || !strings.Contains(outcome.Signals, "verb:pr.") || strings.Contains(outcome.Signals, "complex") {
-			t.Errorf("signals = %q", outcome.Signals)
-		}
-		if outcome.TaskID != "run-17:pr.title" && outcome.TaskID != "run-17:pr.body" {
-			t.Errorf("outcome is not run-rateable: %+v", outcome)
-		}
-		if outcome.ErrorKind == "validation" {
-			invalid++
-		}
-		if strings.Contains(outcome.Note, "escalated=true") {
-			escalated++
-		}
-	}
-	if invalid != 2 || escalated != 2 {
-		t.Errorf("invalid/escalated outcomes = %d/%d, want 2/2", invalid, escalated)
-	}
 	health, err := tracker.ChannelHealth(context.Background(), "ollama", budget.BreakerThreshold, budget.BreakerWindow)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if health.FailuresRecent != 0 || health.CircuitOpen {
 		t.Fatalf("validation rejection polluted transport breaker: %+v", health)
-	}
-	if _, err := tracker.RateOutcome(context.Background(), "run-17:pr.title", true, "useful draft"); err != nil {
-		t.Fatalf("rate run-scoped PR outcome: %v", err)
 	}
 }
 
@@ -240,16 +212,14 @@ func TestDraftPullRequestContextFailureUsesStaticWithoutModels(t *testing.T) {
 	if draft.Title != "fix parser #8" || !strings.Contains(draft.Body, "Test stage: completed successfully") {
 		t.Fatalf("static draft = %+v\n%s", draft, draft.Body)
 	}
-	outcomes, err := tracker.OutcomesSince(context.Background(), time.Time{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(outcomes) != 2 {
-		t.Fatalf("static outcomes = %d, want 2", len(outcomes))
-	}
-	for _, outcome := range outcomes {
-		if outcome.CLI != "static" || outcome.TaskID == "" || !strings.Contains(outcome.Note, "static_fallback=true") || !strings.Contains(outcome.Signals, "clerical") || !strings.Contains(outcome.Signals, "static-fallback") || !strings.Contains(outcome.Signals, "verb:pr.") {
-			t.Errorf("static outcome = %+v", outcome)
+	// The static path makes no model call, so it must leave no usage behind.
+	for _, ch := range []string{"ollama", "claude"} {
+		st, err := tracker.State(context.Background(), ch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.SessionCount != 0 || st.WeeklyCount != 0 {
+			t.Errorf("static draft recorded %s usage: %+v", ch, st)
 		}
 	}
 }

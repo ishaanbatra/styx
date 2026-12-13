@@ -21,9 +21,9 @@ VERBS
                              the cwd if no ID),
                              rewiring the styx toolbelt + guidance
   budget                    Per-channel usage summary
-  learn [--scorecard|--dry-run|--list|--forget <id>]
-                            Digest dispatch outcomes + retrospectives into
-                            learned preferences (local ollama; reversible)
+  prefs [ls] | prefs forget <id>
+                            List or remove the preferences the conductor
+                            saved (they are folded into its guidance)
   doctor [--fix]            Preflight CLIs, capability cards, ollama models
   project ls|add|rm|rename  Manage project registry
   migrate-secrets           One-time: move env-var secrets to macOS Keychain

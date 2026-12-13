@@ -103,8 +103,7 @@ func newTaskRegistry(rootCtx context.Context, limit int, board *activity.Board, 
 
 // Spawn registers a task and starts it immediately when the cap and ordering
 // rules allow, else leaves it queued. Returns the task id and initial state.
-// The run func receives the assigned id so completion bookkeeping (outcome
-// rows) can reference the task.
+// The run func receives the assigned id.
 func (r *taskRegistry) Spawn(spec taskSpec, run func(context.Context, string) (map[string]any, error)) (string, string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

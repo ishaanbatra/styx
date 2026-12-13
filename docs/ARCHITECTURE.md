@@ -177,22 +177,17 @@ Shared pieces:
   verifies that Ollama has both the brain model (`qwen2.5-coder:7b` by default)
   and embedding model pulled. `--fix` pulls missing Ollama models; MLX cache
   inspection and model pre-download are explicitly deferred.
-- `learn.go` — `cmdLearn(a *app, args []string) error`, the `styx learn`
-  verb surface (second-tier switch, right after `intel`). Flags:
-  `--scorecard` (renders `internal/learn.Build(rows, 30).Render()` over
-  `a.tracker.OutcomesSince` for the trailing `scorecardWindow` = 30 days, no
-  memory store touched), `--list` (renders `KindRoutingPreference` +
-  `KindUserPreference` items via `memory.Store.TopByKind`, with id/source/
-  date/confidence so entries are addressable), `--forget <id>` (hard-deletes
-  via `memory.Store.Delete` — the reversibility guarantee), and bare
-  `styx learn`/`--dry-run` which route to `runLearn`, a deliberate
-  not-implemented stub (`"styx learn digest not implemented yet — use
-  --scorecard, --list, or --forget"`) until the digest lands. `--list` and
-  `--forget` share `openGlobalMemory()`, which opens (creating if needed)
-  `~/.config/styx/state/memory/global.db` — the same global store the
-  launcher's `recallRoutingPrefs` reads for guidance injection. Unknown
-  flags and a missing/non-numeric `--forget` id error immediately, naming
-  the bad flag/id.
+- `prefs.go` — `cmdPrefs(args []string) error`, the `styx prefs` verb.
+  `ls` (the default) renders `KindRoutingPreference` + `KindUserPreference`
+  items from the global store via `memory.Store.TopByKind`, with
+  id/source/date/confidence so entries are addressable; `forget <id>`
+  hard-deletes one via `memory.Store.Delete`. Both go through
+  `openGlobalMemory()`, which opens (creating if needed)
+  `~/.config/styx/state/memory/global.db` — the same store the launcher's
+  `recallRoutingPrefs`/`recallUserPrefs` read for guidance injection. The
+  verb needs no routing or budget wiring, so it is dispatched before the
+  app is built. Unknown subcommands and a missing/non-numeric id error
+  immediately.
 - `mcp.go` — MCP tool handlers, JSON schemas, tool assembly, and the `styx mcp`
   command entry point. Defines `routeArgs` (Task, Verb, Signals, Project),
   `routeResult` (Channel, Model, Effort, FallbackChain, Reasoning, Budget,
@@ -744,29 +739,9 @@ WAL change: `projects.toml` is written via `config.SaveProjects` tmp+rename,
 the model cache is written via `modelsync.Cache.Save` tmp+rename, and
 same-repo pipeline runs are serialized by `internal/pipeline/lock.go`.
 
-`internal/budget/outcome.go` adds a second append-only table, `outcomes`, in
-the same `usage.db` — the learning substrate shared with the planned
-self-improvement digest (`styx learn`, B1 async-dispatch spec). Its schema
-(`id`, `ts`, `project`, `thread`, `task_id`, `cli`, `model`, `signals`,
-`risk`, `duration_s`, `tokens_in`, `tokens_out`, `error_kind`, `background`,
-`rating`, `note`) records one dispatch-completion row per call, independent
-of the token-counting `usage` table. `RecordOutcome(ctx, Outcome)` appends a
-row. The debug, dead-code, map-impact, and cross-repo command pipelines append
-exactly one row after their inputs resolve, including routing blocks, missing
-channels, send failures, safety aborts, and report-write failures. Their
-failure rows carry the classified error kind and use a non-cancelable derivative
-of the run context so a killed or timed-out run can still reach the ledger.
-Tracker-write errors at command send/outcome sites are narrated and remain
-non-fatal. `RateOutcome(ctx, ref, ok, note)` is the single sanctioned mutation: it
-stamps `rating`/`note` onto the most-recent row whose `thread` or `task_id`
-matches `ref` (`ORDER BY id DESC LIMIT 1`), erroring loudly on no match —
-callers rate by handle, not by row id, and get last-dispatch semantics for
-free. `OutcomesSince(ctx, since)` reads rows with `ts >= since.Unix()` newest
-first (`time.Time{}` returns the full table, since its zero-value Unix
-timestamp is far in the past). The `outcomesSchema` DDL runs idempotently in
-`New`, right after the existing `usage`/`cooldown` schema exec and before the
-v0.3/v0.4 `ALTER TABLE` migrations — additive, so it never touches existing
-`usage.db` files' prior tables.
+Older `usage.db` files may still carry an `outcomes` table from the removed
+dispatch-outcome ledger (`styx learn`, `rate_dispatch`). Nothing creates,
+reads, or writes it any more; it is left in place rather than dropped.
 
 ## Projects & paths (internal/project, internal/config/projects.go, internal/paths)
 
@@ -849,29 +824,19 @@ Long-term memory is stored in SQLite databases under
 typed items (`decision`, `todo`, `distillation`, `brief`, `fact`,
 `routing-preference`, `user-preference`, or `retrospective`) with source
 metadata, provenance columns (`project`, `scope`, `confidence`, `last_used_at`),
-creation time, a `consumed_at` timestamp, and a float32 embedding packed as a
-little-endian blob. `user-preference` captures how the user likes to work
-(fed by `styx learn`); `retrospective` holds raw session notes that are
-digest fuel only — never injected into recall or prompts, they exist purely
-for a later summarization pass to consume. Old memory DBs are migrated
-additively on open (including `consumed_at`, which defaults to `0` — zero
-value = unconsumed — so pre-existing rows on upgrade read as never-consumed);
-unset confidence defaults to `1`, while one-off routing preferences enter at
+creation time, and a float32 embedding packed as a little-endian blob.
+`routing-preference` and `user-preference` items are what the conductor
+saves with `memory_save` and what the launcher folds into guidance;
+`retrospective` holds end-of-session notes that are recallable but never
+injected. Old memory DBs are migrated additively on open (the schema keeps an
+unused `consumed_at` column from the removed digest so existing files need no
+rewrite); unset confidence defaults to `1`, while one-off routing preferences enter at
 lower confidence and may carry a scope hint such as `reviews`. The store API
 supports open, close, insert, and newest-first full scans (`Add`, `All`), plus
-learning-loop methods: `TopByKind(kind, k)` ranks same-kind items by the
-recall decay curve with similarity fixed at 1 (`confidence * 0.5^(age/90d)`),
-so the top preferences are the newest, most confident ones and drift resolves
-itself; `UnconsumedByKind(kind)` returns items with a zero `ConsumedAt`,
-oldest first, for a digest to work through in order; `MarkConsumed(ids)`
-stamps `consumed_at` on a batch (empty slice is a no-op); `Delete(id)` and
-`UpdateEvidence(id, text)` both error loudly on an unknown id (Delete backs
-`styx learn --forget`'s honesty; UpdateEvidence is the digest's dedupe path —
-a re-learned memory gets fresher text and `created_at` instead of a duplicate
-row); `MostSimilar(kind, vec)` returns the same-kind item with the highest
-cosine similarity (zero `Item`, similarity `0` when the store holds no items
-of that kind) — the seam a caller uses to decide "update existing evidence"
-vs. "add a new memory" before writing. `Recall` embeds a query and ranks
+`TopByKind(kind, k)`, which ranks same-kind items by the recall decay curve
+with similarity fixed at 1 (`confidence * 0.5^(age/90d)`), so the top
+preferences are the newest, most confident ones, and `Delete(id)`, which
+errors loudly on an unknown id (it backs `styx prefs forget`). `Recall` embeds a query and ranks
 items across one or more stores by brute-force cosine similarity weighted by
 confidence and recency (`confidence * 0.5^(age/90d)`), so stale or
 low-confidence corrections fade at personal scale. In a multi-project REPL
@@ -887,142 +852,6 @@ call site embeds a single text per user action (recall
 query, `memory_save`, distillation, brief indexing, routing-preference
 correction, session-end summary) — no call site batches, so `EmbedBatch` stays
 unimplemented pending bulk-embedding intel indexing.
-
-## Learning (internal/learn)
-
-**Application**: launch-time guidance injection (`cmd/styx/launch.go`,
-documented under "Launcher" below) is the entire application mechanism for
-what this package writes. No other code path reads `routing-preference` or
-`user-preference` memories — the digest below and `styx learn` only produce
-and manage them; the conductor's system prompt is where they take effect,
-folded in as two sections (`## Routing preferences (learned)` and `##
-User preferences (learned)`) each time the conductor launches.
-
-Deterministic scorecard aggregation layer over dispatch outcomes — no LLM
-involvement, read-only on routing.toml and code. `Scorecard` groups
-`budget.Outcome` rows (seeded by real dispatch history) into `Cell` structs
-(one per cli × signal pair), computing tallies (attempts, clean rate), medians
-(duration, tokens), and rating counts. A row with N signals contributes to N
-cells; a row with no signals lands in a `"(none)"` cell. Clean = no
-classified error *and* not rated bad. The scorecard is the mechanical evidence
-ground truth for digest citations (`scorecard:<cli>/<signal>`) and feeds both
-the learning digest (Task 5-6: ollama-backed summarization of scorecard +
-retrospectives into preference memories) and styx learn --scorecard human
-inspection.
-
-**Digest client** (`internal/learn/digest.go`): The `Digester` type wraps a
-local ollama `/api/chat` endpoint and uses structured output to propose
-candidate memories from a scorecard, unconsumed retrospectives, and rating
-notes. Its chat shape (`Model`, `Stream`, `Think`, `Format`, `KeepAlive`,
-`Options`, `Messages`) closely mirrors `internal/brain`'s shape to leverage
-the same ollama tuning (configured `[ollama].keep_alive`, dynamic `num_ctx`
-sizing based on system + user prompt length, temperature 0 for deterministic classification)
-and the same local brain model (default `qwen2.5-coder:7b`). Unlike the brain
-which is REPL-coupled and ships with the conductor, the digest client is
-fully self-contained and invoked on demand by `styx learn` without requiring
-a REPL or brain session. `Propose(ctx, scorecard, retros, ratingNotes)` fails
-loudly when ollama is unreachable — never returns empty silently; any upstream
-failure is surfaced wrapped with context.
-
-**Candidate schema**: `Candidate{Kind, Text, Confidence, Evidence}`. `Kind`
-is an enum (`routing-preference` or `user-preference`); `Text` is a standalone
-plain sentence for injection into future guidance; `Confidence` is a float in
-(0,1] indicating certainty; `Evidence` is exactly one citation — either
-`scorecard:<cli>/<signal>` naming a real scorecard cell or `retro:<id>` naming
-a gathered retrospective id shown to the model. The schema enforces these
-constraints at the ollama structured-output layer.
-
-**Evidence guard** (`FilterByEvidence`): Mechanical hallucination filter that
-rejects candidates before any write, dropping those with:
-- kind not in the whitelist (`routing-preference`, `user-preference`)
-- empty or whitespace-only text
-- confidence outside (0,1]
-- evidence citations that do not name a real scorecard cell (parsed as
-  `scorecard:<cli>/<signal>`, verified against `Scorecard.HasCell`)
-  or a real retrospective id (parsed as `retro:<id>`, verified against the
-  provided `[]RetroNote`)
-- evidence in any other format (neither scorecard nor retro prefix)
-
-Survivors are capped at `maxCandidates = 5` (a hallucination bound: at worst 5
-bad sentences, each still evidence-checked and printed). Drop reasons are
-human-readable, one per dropped candidate.
-
-**Verb surface** (`cmd/styx/learn.go`, see above): `styx learn --scorecard`
-renders the table above with no memory store touched; `styx learn --list`
-and `styx learn --forget <id>` inspect/reverse the learned
-`routing-preference`/`user-preference` memories the digest writes; bare
-`styx learn` (with an optional `--dry-run`) now runs the full digest —
-implemented as of Task 6. Manual only, by design: no daemon runs the digest
-automatically.
-
-**The digest pass** (`runLearnDigest` in `cmd/styx/learn.go`, called by the
-thin production wrapper `runLearn` which wires a real `memory.NewOllamaEmbedder`
-against `a.routing.Brain.EmbedModel` and a `learn.Digester` against
-`a.routing.Brain.Model`, both pointed at the resolved
-`a.routing.Ollama.Host`). One digest pass is six steps:
-
-1. **Scorecard** — `learn.Build` over `a.tracker.OutcomesSince(now -
-   scorecardWindow)`, same as `--scorecard`.
-2. **Gather** — `store.UnconsumedByKind(KindRetrospective)` plus rated
-   dispatch notes (`Rating`+`Note` on outcome rows) from the same window.
-3. **Propose** — `dig.Propose(ctx, scorecard.Render(), retros, notes)`
-   against the local ollama brain model; an unreachable/erroring ollama
-   returns here and the whole pass aborts with a wrapped error — nothing
-   downstream runs.
-4. **Evidence guard** — `learn.FilterByEvidence` drops any candidate whose
-   citation doesn't name a real scorecard cell or gathered retrospective;
-   every drop is printed (`dropped: "<text>" — <reason>`), never silent.
-5. **Dedupe** — see below.
-6. **Write + consume** — see below.
-
-**Plan-before-write (partial-failure safety)**: after the evidence guard,
-*every* surviving candidate is embedded (`emb.Embed`) and dedupe-checked
-(`store.MostSimilar`) into an in-memory `plannedWrite` list *before any
-store write happens*. If ollama's embed call fails on any candidate midway
-through planning, `runLearnDigest` returns a wrapped error immediately —
-nothing has been written yet and no retrospective has been marked consumed,
-so a flaky/ollama-down run never leaves partial state. This is the same
-plan-then-commit discipline as `execute`'s apply step, applied to memory
-writes instead of file writes.
-
-**Dedupe**: for each planned candidate, `store.MostSimilar(ctx, candidate.Kind,
-vec)` finds the closest same-kind existing memory. Cosine similarity ≥
-`dedupeSimilarity` (`0.9`, `cmd/styx/learn.go`) means "refresh, don't
-duplicate": the plan records the existing row's id instead of a new write.
-Below threshold, the candidate becomes a new memory row.
-
-**Write phase**: runs only after planning completes successfully (and is
-skipped entirely in `--dry-run`, see below). For each planned write:
-- **Dedupe hit** (`dupeID > 0`): `store.UpdateEvidence(ctx, dupeID, text)`
-  overwrites the existing row's text with the refreshed provenance string —
-  same row id, no new memory. Narrated as `refreshed <id> [<kind>]: <text>`.
-- **New row**: `store.Add` with `Source: "styx-learn"`, `Scope: "global"`,
-  `Confidence` carried verbatim from the candidate, and the embedding vector
-  computed during planning. Narrated as `learned <id> [<kind>]: <text>`.
-
-Written/refreshed text always has the provenance suffix appended to the
-candidate's raw sentence: `<sentence> [learned-by styx-learn <YYYY-MM-DD>;
-evidence: <citation>]` — e.g. `codex handles complex specced work well
-[learned-by styx-learn 2026-07-07; evidence: scorecard:codex/complex]`. The
-date is `time.Now()` at write time; the citation is the candidate's raw
-`scorecard:<cli>/<signal>` or `retro:<id>` evidence string, preserved
-verbatim so `--list` and future digest passes can trace it back.
-
-**Consumed-marking timing**: retrospectives gathered in step 2 are marked
-consumed (`store.MarkConsumed`) only *after* every planned write in the write
-phase has succeeded — the very last step of a live (non-dry-run) pass. A
-retrospective is never marked consumed by a dry run, and never marked
-consumed if any write in the phase fails partway (the function returns the
-wrapped error before reaching `MarkConsumed`).
-
-**`--dry-run`**: stops immediately after the plan phase, before the write
-phase. Narrates each planned action without doing it — `would learn [<kind>,
-conf X.XX]: <text>` for new rows, `would refresh memory <id> [<kind>, conf
-X.XX]: <text>` for dedupe hits — followed by `dry run: nothing written,
-retrospectives left unconsumed`. Embeds and `MostSimilar` dedupe checks still
-run during planning (so a dry run still requires ollama to be reachable and
-still surfaces the same loud failure if it isn't), but the store is never
-mutated and retrospectives stay unconsumed for the next real pass.
 
 ## Ship (cmd/styx/ship.go, cmd/styx/pr_draft.go, internal/execute, internal/prdraft, internal/pipeline)
 
@@ -1045,7 +874,7 @@ PR unless a skip flag makes the path model-free, and hands off to
 - `cmd/styx/pr_draft.go` runs the two bounded prose microtasks (`pr.title`,
   `pr.body`) through `internal/microtask`, routed by `internal/router` — the
   only remaining consumer of the routing rules — and records each attempt as
-  a usage row and outcome.
+  a usage row.
 - `internal/pipeline` is reduced to the run record those packages share:
   `State`/`Stage` (goal, branch, per-stage outcome), `NewState`, and
   `NewRunID` (also used to mint run-ids for conductor dispatch attribution).
@@ -1199,9 +1028,8 @@ embedding-based `recallRoutingPrefs(a *app)` that built an
 `user-preference` memory text into the routing section (and vice versa) and
 depended on ollama being reachable at launch time. The kind-exact
 `TopByKind` switch fixes both: it is exact per-kind (no cross-contamination
-between the two sections) and embedder-free, so guidance injection — the
-entire application mechanism for `styx learn`'s output, see "Learning"
-above — still works with ollama down; any store-open/read failure is
+between the two sections) and embedder-free, so guidance injection still
+works with ollama down; any store-open/read failure is
 best-effort, narrated via `logStatus`, and yields `""` rather than blocking
 the launch. It resolves the running binary via
 `os.Executable()` (so the spawned Claude Code always shells back out to
@@ -1225,7 +1053,7 @@ routing brain and the conductor dispatch surface as fourteen tools for MCP
 hosts like OpenClaw or Claude Code: `route`, `budget_status`, `record_usage`,
 `channel_health`, `get_intel`, `refresh_intel`, `recall`, `dispatch`,
 `dispatch_parallel`, `thread_status`, `memory_save`, `pipeline_run`,
-`rate_dispatch`, and `collect`. Pure stdlib, no provider SDK; stdout carries
+and `collect`. Pure stdlib, no provider SDK; stdout carries
 the protocol, status stays on stderr. `cmd/styx/mcp.go` adapts tool args onto
 `internal/router`, `internal/budget`, `internal/intel`, and `internal/memory`.
 
@@ -1391,7 +1219,7 @@ REPL loop.
   section) covers mid-run freshness, so these brackets are just the
   start/end frames.
   `conductorTools(d)` returns seven tools: `dispatch`, `dispatch_parallel`,
-  `thread_status`, `memory_save`, `pipeline_run`, `rate_dispatch`, and
+  `thread_status`, `memory_save`, `pipeline_run`, and
   `collect`. (Deviation
   from the Task 8 brief, which put the board on the per-project `managed`
   struct: the board must exist at `newConductorDeps` time to thread into the
@@ -1475,31 +1303,13 @@ REPL loop.
   itself is never lost, only the in-call observation of it. A nil `d.reg`
   (registry unavailable) is rejected loudly rather than silently falling
   back to a direct `Dispatch` call.
-  **Every dispatch completion — a local one-shot branch, the awaited
-  fork, and the background fork alike — appends one `budget.Outcome` row**
-  via `(*Tracker).RecordOutcome` (see "Budget tracker" `outcomes` table):
-  CLI, resolved model, risk, wall-clock duration, real token counts, and
-  `Signals` (routing signals extracted from the raw message via
-  `dispatchSignals` → `signals.Extract("dispatch", []string{message},
-  config.Project{})`, comma-joined — recorded for learning, not routing,
-  since the conductor picks the cli explicitly). `ErrorKind` is `""` on
-  success, else the channel's `channel.ClassifiedError.Kind` when the
-  dispatch error wraps one, else `"other"` (`outcomeErrKind`). As with the
-  budget-event record above, an outcome-record failure is narrated via
-  `logStatus` and never fails an otherwise-completed dispatch — this is
-  the plan's one sanctioned soften of "never swallow errors". Awaited
-  outcome rows now carry a non-empty `TaskID` with `Background: false`
-  (distinguishing them from `background: true` rows, which carry both
-  `TaskID` and `Background: true`) — before this task only background rows
-  ever set `TaskID`. Post-dispatch bookkeeping (append the outcome row,
-  wrap a dispatch error as `dispatch %s: %w`, or shape the success result
-  map) is the shared `(*conductorDeps).finishDispatch(ctx, dispatchMeta, res
-  agent.TurnResult, dispatchErr error) (map[string]any, error)` method —
-  built from a `dispatchMeta{ProjectID, Thread, CLI, Model, Risk, Signals,
-  TaskID, Background, Start}` struct assembled before either fork's
-  `Manager.Dispatch` runs. `finishDispatch` is the one function every task
-  completion (awaited or background) shares — reused verbatim, not
-  reimplemented.
+  Usage is recorded inside `Manager.Dispatch` (one `budget.Event` per turn),
+  so the handlers do no further bookkeeping: the shared
+  `finishDispatch(dispatchMeta, res agent.TurnResult, dispatchErr error)`
+  wraps a dispatch error as `dispatch %s: %w` or shapes the success result
+  map from a `dispatchMeta{Thread, CLI, Model, Start}` assembled before
+  either fork's `Manager.Dispatch` runs. Every task completion (awaited or
+  background) goes through it.
 - **`background: bool`** — `dispatch` takes an optional `background`
   argument. `true` spawns the same kind of `taskRegistry` task as the
   awaited path above (same `spec`, same `d.reg.Spawn` call) but skips the
@@ -1611,15 +1421,6 @@ REPL loop.
   for the research/debug indexing step. On success returns `{pipeline, done:
   true, note}` pointing at `styx/research/`, `styx/debug/`, and `styx/plans/` for
   artifacts; the ship result also carries `{pr_url, metadata_errors}`.
-- `rate_dispatch(thread_or_task, ok, note?)` — stamps a rating onto the
-  **most recent matching outcome row** (by thread name or background task
-  id) via `(*budget.Tracker).RateOutcome`, feeding the future `styx learn`
-  loop. Rejects an empty `thread_or_task` before calling the tracker (a
-  plain error, not a tracker round-trip); `RateOutcome` itself errors loudly
-  on an unknown ref too, so there's no silent no-op. `ok: true` writes
-  `Rating: "good"`, `false` writes `"bad"`; `note` is freeform and optional.
-  Guidance baked into the tool description: rate only notable outcomes, not
-  every dispatch. Returns `{rated: true, outcome_id, target}`.
 - `collect(task_id?, wait?, timeout_s?)` — the read side of async dispatch,
   backed by the shared `collectOne(reg *taskRegistry, tk bgTask)
   map[string]any` helper. The optional fields are additive; omitting `wait`
@@ -2117,15 +1918,7 @@ transition to `status:"done"` with the fakeagent's text once its
 and no `bg` line once the result is claimed. This is hermetic by default: no
 Docker (a plain subprocess + fake-CLIs-on-PATH gives the same isolation for a
 single-binary CLI without the image/build overhead), no network beyond a
-possibly-absent local ollama, and no real AI-CLI calls. `TestLearnScorecardSeesDispatchOutcomes` closes the
-learning loop across two separate processes sharing one isolated config: a
-`dispatch` call over the `styx mcp` subprocess writes an outcome row to the
-isolated `usage.db`, then a second, independently-spawned `styx learn
---scorecard` process — with `HOME`/`XDG_CONFIG_HOME`/`PATH` reconstructed from
-`filepath.Dir(proj)` to match the server's env — reads that same db and
-renders the aggregated `claude × trivial: 1/1 clean` cell (a message ≤50
-chars tags the `trivial` signal); no ollama is involved since `--scorecard`
-is the deterministic aggregation layer. `TestLiveSmoke` is
+possibly-absent local ollama, and no real AI-CLI calls. `TestLiveSmoke` is
 skipped unless `STYX_E2E_LIVE=1`, in which case it runs `styx doctor` and a
 live ollama one-shot dispatch through the real routing brain model — meant to
 be run manually and rarely, since it consumes real quota/local resources.

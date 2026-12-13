@@ -158,8 +158,8 @@ func selectConductorHost(flagHost, configHost string) (launcher.Host, error) {
 
 // conductorGuidance assembles the final --append-system-prompt content:
 // base guidance, the focus project's registry alias, extra-repo notes, and
-// the two learned-preference sections (the entire application mechanism of
-// styx learn — nothing else consumes learned state), and the commit-attribution
+// the two saved-preference sections (memory_save routing-preference and
+// user-preference items; styx prefs lists and prunes them), and the commit-attribution
 // instruction that standardizes attribution across conductor hosts.
 func conductorGuidance(base, focusName, extraNote, prefs, userPrefs string) string {
 	g := base

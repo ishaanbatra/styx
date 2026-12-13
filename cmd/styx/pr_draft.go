@@ -3,8 +3,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"sort"
-	"strings"
 
 	"github.com/ishaanbatra/styx/internal/budget"
 	"github.com/ishaanbatra/styx/internal/microtask"
@@ -44,14 +42,7 @@ func draftPullRequestWithBase(ctx context.Context, a *app, proj project.Project,
 		}
 		// Missing git evidence is uncertainty, so fail safe to a draft PR.
 		packet.DraftRequired = true
-		draft := staticPullRequestDraft(packet)
-		titleSignals := prDraftSignals("pr.title", packet, proj)
-		recordPRMicrotask(ctx, a, proj.ID, stateRunID(state), "pr.title", titleSignals,
-			microtask.Result[prdraft.TitleDraft]{Value: prdraft.StaticTitle(packet), StaticFallback: true})
-		bodySignals := prDraftSignals("pr.body", packet, proj)
-		recordPRMicrotask(ctx, a, proj.ID, stateRunID(state), "pr.body", bodySignals,
-			microtask.Result[prdraft.BodyDraft]{Value: prdraft.StaticBody(packet), StaticFallback: true})
-		return draft
+		return staticPullRequestDraft(packet)
 	}
 
 	titleSignals := prDraftSignals("pr.title", packet, proj)
@@ -59,14 +50,14 @@ func draftPullRequestWithBase(ctx context.Context, a *app, proj project.Project,
 		prdraft.TitlePrompt(packet), prdraft.ParseTitle,
 		func(d prdraft.TitleDraft) error { return prdraft.ValidateTitle(packet, d) },
 		prdraft.StaticTitle(packet))
-	recordPRMicrotask(ctx, a, proj.ID, stateRunID(state), "pr.title", titleSignals, titleResult)
+	recordPRMicrotask(ctx, a, proj.ID, stateRunID(state), "pr.title", titleResult)
 
 	bodySignals := prDraftSignals("pr.body", packet, proj)
 	bodyResult := runPRMicrotask(ctx, a, proj.Path, "pr.body", bodySignals,
 		prdraft.BodyPrompt(packet), prdraft.ParseBody,
 		func(d prdraft.BodyDraft) error { return prdraft.ValidateBody(packet, d) },
 		prdraft.StaticBody(packet))
-	recordPRMicrotask(ctx, a, proj.ID, stateRunID(state), "pr.body", bodySignals, bodyResult)
+	recordPRMicrotask(ctx, a, proj.ID, stateRunID(state), "pr.body", bodyResult)
 
 	return pullRequestDraft{
 		Title: titleResult.Value.Title, Body: prdraft.RenderBody(packet, bodyResult.Value),
@@ -155,20 +146,13 @@ func prMicrotaskTargets(ctx context.Context, a *app, verb string, sigs []string)
 	return primary, fallback, nil
 }
 
-func recordPRMicrotask[T any](ctx context.Context, a *app, projectID, runID, verb string, sigs []string, result microtask.Result[T]) {
+// recordPRMicrotask appends one usage row per drafting attempt so PR prose
+// counts against the same budget ledger as every other model call.
+func recordPRMicrotask[T any](ctx context.Context, a *app, projectID, runID, verb string, result microtask.Result[T]) {
 	if a == nil || a.tracker == nil {
 		return
 	}
-	sortedSignals := append([]string(nil), sigs...)
-	sort.Strings(sortedSignals)
-	ref := prMicrotaskRef(runID, verb)
 	for _, attempt := range result.Attempts {
-		validation := "valid"
-		if attempt.ValidationError != "" {
-			validation = "invalid"
-		} else if attempt.Error != "" {
-			validation = "not_run"
-		}
 		usageErrorKind := ""
 		if !attempt.SendSucceeded {
 			usageErrorKind = attempt.ErrorKind
@@ -182,57 +166,7 @@ func recordPRMicrotask[T any](ctx context.Context, a *app, projectID, runID, ver
 		if err := a.tracker.Record(ctx, event); err != nil {
 			logStatus("record %s usage failed: %v", verb, err)
 		}
-		note := fmt.Sprintf("verb=%s;validation=%s;escalated=%t;static_fallback=false", verb, validation, attempt.Escalated)
-		signalText := prMicrotaskSignals(sortedSignals, verb, attempt.Escalated, false)
-		if err := a.tracker.RecordOutcome(ctx, budget.Outcome{
-			Project: projectID, TaskID: ref, CLI: attempt.Channel, Model: attempt.Model,
-			Signals: signalText, Risk: "read", DurationS: attempt.Duration.Seconds(),
-			TokensIn: attempt.TokensIn, TokensOut: attempt.TokensOut,
-			ErrorKind: attempt.ErrorKind, Note: note,
-		}); err != nil {
-			logStatus("record %s outcome failed: %v", verb, err)
-		}
 	}
-	if result.StaticFallback {
-		escalated := false
-		for _, attempt := range result.Attempts {
-			escalated = escalated || attempt.Escalated
-		}
-		if err := a.tracker.RecordOutcome(ctx, budget.Outcome{
-			Project: projectID, TaskID: ref, CLI: "static", Model: "deterministic",
-			Signals: prMicrotaskSignals(sortedSignals, verb, escalated, true), Risk: "read",
-			Note: fmt.Sprintf("verb=%s;validation=static;escalated=%t;static_fallback=true", verb, escalated),
-		}); err != nil {
-			logStatus("record %s static outcome failed: %v", verb, err)
-		}
-	}
-}
-
-func prMicrotaskSignals(base []string, verb string, escalated, staticFallback bool) string {
-	set := make(map[string]bool, len(base)+3)
-	for _, signal := range base {
-		set[signal] = true
-	}
-	set["verb:"+verb] = true
-	if escalated {
-		set["escalated"] = true
-	}
-	if staticFallback {
-		set["static-fallback"] = true
-	}
-	all := make([]string, 0, len(set))
-	for signal := range set {
-		all = append(all, signal)
-	}
-	sort.Strings(all)
-	return strings.Join(all, ",")
-}
-
-func prMicrotaskRef(runID, verb string) string {
-	if runID == "" {
-		return ""
-	}
-	return runID + ":" + verb
 }
 
 func stateGoal(state *pipeline.State) string {

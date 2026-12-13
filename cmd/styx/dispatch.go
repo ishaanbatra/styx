@@ -283,6 +283,9 @@ func dispatch(verb string, args []string) error {
 		return cmdProject(args)
 	case "budget":
 		return cmdBudget(args)
+	case "prefs":
+		// Opens only the global memory store — no routing/budget wiring.
+		return cmdPrefs(args)
 	case "doctor":
 		return cmdDoctor(args)
 	case "watch":
@@ -304,8 +307,6 @@ func dispatch(verb string, args []string) error {
 	switch verb {
 	case "graphify":
 		return cmdGraphify(a, args)
-	case "learn":
-		return cmdLearn(a, args)
 	case "mcp":
 		return cmdMCP(a, args)
 	case "ship":
