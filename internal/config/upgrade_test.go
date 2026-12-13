@@ -7,156 +7,6 @@ import (
 	"testing"
 )
 
-func TestEnsureImplementRules_InjectsWhenAbsent(t *testing.T) {
-	src := `[[rule]]
-verb = "plan"
-use  = "claude:sonnet-4-6"
-fallback = ["codex:gpt-5"]
-`
-	got, changed := EnsureImplementRules(src)
-	if !changed {
-		t.Fatal("expected changed=true when implement rule is absent")
-	}
-	if !strings.Contains(got, `verb = "implement"`) {
-		t.Errorf("implement verb not injected:\n%s", got)
-	}
-	if !strings.Contains(got, "codex:gpt-5") {
-		t.Error("expected codex as the primary implementer")
-	}
-	// The complex-signal rule must precede the catch-all so first-match picks it.
-	complexIdx := strings.Index(got, `signals = ["complex"]`)
-	catchAllIdx := strings.LastIndex(got, `verb = "implement"`)
-	if complexIdx == -1 || complexIdx > catchAllIdx {
-		t.Error("complex-signal implement rule must come before the catch-all implement rule")
-	}
-}
-
-func TestEnsureImplementRules_IdempotentWhenPresent(t *testing.T) {
-	src := `[[rule]]
-verb = "implement"
-use  = "codex:gpt-5"
-fallback = ["claude:sonnet-4-6"]
-`
-	got, changed := EnsureImplementRules(src)
-	if changed {
-		t.Error("expected changed=false when implement rule already present")
-	}
-	if got != src {
-		t.Error("content must be unchanged when implement rule already present")
-	}
-}
-
-func TestEnsureDebugRules(t *testing.T) {
-	src := `[[rule]]
-verb = "research"
-use = "agy:default"
-`
-	got, changed := EnsureDebugRules(src)
-	if !changed {
-		t.Fatal("expected debug rules to be injected")
-	}
-	for _, verb := range []string{"debug.sweep", "debug.review.codex", "debug.review.claude"} {
-		if strings.Count(got, `verb = "`+verb+`"`) != 1 {
-			t.Errorf("expected exactly one %s rule:\n%s", verb, got)
-		}
-	}
-	again, changed := EnsureDebugRules(got)
-	if changed || again != got {
-		t.Fatal("second debug-rule upgrade must be a no-op")
-	}
-}
-
-func TestEnsureDebugRulesPreservesCustomPartialRule(t *testing.T) {
-	src := `[[rule]]
-verb = "debug.sweep"
-use = "claude:opus"
-`
-	got, changed := EnsureDebugRules(src)
-	if !changed {
-		t.Fatal("missing review rules must be injected")
-	}
-	if strings.Count(got, `verb = "debug.sweep"`) != 1 || !strings.Contains(got, `use = "claude:opus"`) {
-		t.Fatalf("custom sweep rule was changed or duplicated:\n%s", got)
-	}
-}
-
-func TestEnsureDeadCodeRule(t *testing.T) {
-	tests := []struct {
-		name        string
-		src         string
-		wantChanged bool
-		wantUse     string
-	}{
-		{name: "absent", src: "[[rule]]\nverb = \"research\"\nuse = \"agy:default\"\n", wantChanged: true, wantUse: `use  = "agy:Gemini 3.1 Pro (High)"`},
-		{name: "custom present", src: "[[rule]]\nverb = \"dead-code\"\nuse = \"claude:opus\"\n", wantUse: `use = "claude:opus"`},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, changed := EnsureDeadCodeRule(tt.src)
-			if changed != tt.wantChanged {
-				t.Errorf("changed = %t, want %t", changed, tt.wantChanged)
-			}
-			if strings.Count(got, `verb = "dead-code"`) != 1 || !strings.Contains(got, tt.wantUse) {
-				t.Errorf("dead-code rule mismatch:\n%s", got)
-			}
-			again, changed := EnsureDeadCodeRule(got)
-			if changed || again != got {
-				t.Error("second dead-code upgrade must be a no-op")
-			}
-		})
-	}
-}
-
-func TestEnsureMapImpactRule(t *testing.T) {
-	tests := []struct {
-		name, src, wantUse string
-		wantChanged        bool
-	}{
-		{name: "missing", src: "[[rule]]\nverb = \"research\"\nuse = \"agy:default\"\n", wantUse: `use  = "agy:Gemini 3.1 Pro (High)"`, wantChanged: true},
-		{name: "custom present", src: "[[rule]]\nverb = \"map-impact\"\nuse = \"claude:opus\"\n", wantUse: `use = "claude:opus"`},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, changed := EnsureMapImpactRule(tt.src)
-			if changed != tt.wantChanged {
-				t.Errorf("changed = %t, want %t", changed, tt.wantChanged)
-			}
-			if strings.Count(got, `verb = "map-impact"`) != 1 || !strings.Contains(got, tt.wantUse) {
-				t.Errorf("map-impact rule mismatch:\n%s", got)
-			}
-			again, changed := EnsureMapImpactRule(got)
-			if changed || again != got {
-				t.Error("second map-impact upgrade must be a no-op")
-			}
-		})
-	}
-}
-
-func TestEnsureCrossRepoRule(t *testing.T) {
-	tests := []struct {
-		name, src, wantUse string
-		wantChanged        bool
-	}{
-		{name: "missing", src: "[models]\nrefresh_interval_hours = 24\n", wantUse: `use  = "agy:Gemini 3.1 Pro (High)"`, wantChanged: true},
-		{name: "custom present", src: "[[rule]]\nverb = \"cross-repo\"\nuse = \"claude:opus\"\n", wantUse: `use = "claude:opus"`},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, changed := EnsureCrossRepoRule(tt.src)
-			if changed != tt.wantChanged {
-				t.Fatalf("changed = %t, want %t", changed, tt.wantChanged)
-			}
-			if strings.Count(got, `verb = "cross-repo"`) != 1 || !strings.Contains(got, tt.wantUse) {
-				t.Errorf("cross-repo rule mismatch:\n%s", got)
-			}
-			again, changed := EnsureCrossRepoRule(got)
-			if changed || again != got {
-				t.Error("second cross-repo upgrade must be a no-op")
-			}
-		})
-	}
-}
-
 func TestEnsurePRDraftRules(t *testing.T) {
 	tests := []struct {
 		name string
@@ -610,18 +460,6 @@ use  = "gemini:flash"
 	if !result.HostInjected {
 		t.Error("expected [conductor] host to be injected on a config that lacks one")
 	}
-	if !result.DebugInjected {
-		t.Error("expected debug rules to be injected on a pre-debug config")
-	}
-	if !result.DeadCodeInjected {
-		t.Error("expected dead-code rule to be injected on an old config")
-	}
-	if !result.MapImpactInjected {
-		t.Error("expected map-impact rule to be injected on an old config")
-	}
-	if !result.CrossRepoInjected {
-		t.Error("expected cross-repo rule to be injected on an old config")
-	}
 	if !result.PRDraftInjected {
 		t.Error("expected PR drafting rules to be injected on an old config")
 	}
@@ -641,19 +479,11 @@ use  = "gemini:flash"
 	if !strings.Contains(string(b), "[ollama]\n"+ollamaHostKnob) {
 		t.Errorf("post-upgrade file missing Ollama host knob: %s", b)
 	}
-	for _, verb := range []string{"debug.sweep", "debug.review.codex", "debug.review.claude"} {
-		if !strings.Contains(string(b), `verb = "`+verb+`"`) {
-			t.Errorf("post-upgrade file missing %s: %s", verb, b)
+	// Rules for verbs styx no longer has must not be injected.
+	for _, verb := range []string{"debug.sweep", "dead-code", "map-impact", "cross-repo", "implement"} {
+		if strings.Contains(string(b), `verb = "`+verb+`"`) {
+			t.Errorf("post-upgrade file must not inject retired verb %s: %s", verb, b)
 		}
-	}
-	if !strings.Contains(string(b), `verb = "dead-code"`) {
-		t.Errorf("post-upgrade file missing dead-code: %s", b)
-	}
-	if !strings.Contains(string(b), `verb = "map-impact"`) {
-		t.Errorf("post-upgrade file missing map-impact: %s", b)
-	}
-	if !strings.Contains(string(b), `verb = "cross-repo"`) {
-		t.Errorf("post-upgrade file missing cross-repo: %s", b)
 	}
 	for _, verb := range []string{"pr.title", "pr.body"} {
 		if !strings.Contains(string(b), `verb = "`+verb+`"`) {

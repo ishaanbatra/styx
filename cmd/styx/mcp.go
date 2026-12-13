@@ -15,11 +15,9 @@ import (
 	"github.com/ishaanbatra/styx/internal/budget"
 	"github.com/ishaanbatra/styx/internal/channel"
 	"github.com/ishaanbatra/styx/internal/config"
-	"github.com/ishaanbatra/styx/internal/intel"
 	"github.com/ishaanbatra/styx/internal/mcpserver"
 	"github.com/ishaanbatra/styx/internal/memory"
 	"github.com/ishaanbatra/styx/internal/paths"
-	"github.com/ishaanbatra/styx/internal/progress"
 	"github.com/ishaanbatra/styx/internal/router"
 	"github.com/ishaanbatra/styx/internal/signals"
 	"github.com/ishaanbatra/styx/internal/target"
@@ -298,101 +296,6 @@ func resolveProjectStrict(name string) (config.Project, error) {
 	return proj, nil
 }
 
-type getIntelArgs struct {
-	Project string `json:"project"`
-	Section string `json:"section"`
-}
-
-type refreshIntelArgs struct {
-	Project string `json:"project"`
-}
-
-// intelResult carries either the whole index (section == "") or exactly one
-// section slice. Stale/StalenessReason always report freshness; a read never
-// rebuilds.
-type intelResult struct {
-	Project         string       `json:"project"`
-	Stale           bool         `json:"stale"`
-	StalenessReason string       `json:"staleness_reason,omitempty"`
-	Section         string       `json:"section,omitempty"`
-	Index           *intel.Index `json:"index,omitempty"`
-
-	Conventions   *intel.Conventions `json:"conventions,omitempty"`
-	KeySymbols    []intel.KeySymbol  `json:"key_symbols,omitempty"`
-	Modules       []intel.Module     `json:"modules,omitempty"`
-	FileTree      []string           `json:"file_tree,omitempty"`
-	RecentCommits []intel.Commit     `json:"recent_commits,omitempty"`
-	OpenTodos     []intel.Todo       `json:"open_todos,omitempty"`
-}
-
-var getIntelSchema = map[string]any{
-	"type": "object",
-	"properties": map[string]any{
-		"project": map[string]any{"type": "string", "description": "Registered project alias or path (required)."},
-		"section": map[string]any{
-			"type":        "string",
-			"description": "Optional slice: conventions | key_symbols | modules | file_tree | recent_commits | open_todos. Omit for the whole index.",
-		},
-	},
-	"required": []any{"project"},
-}
-
-var refreshIntelSchema = map[string]any{
-	"type": "object",
-	"properties": map[string]any{
-		"project": map[string]any{"type": "string", "description": "Registered project alias or path (required)."},
-	},
-	"required": []any{"project"},
-}
-
-// handleGetIntel loads the persisted index (never rebuilds on read), reports
-// staleness, and returns the whole index or one section.
-func handleGetIntel(ctx context.Context, proj config.Project, section string) (intelResult, error) {
-	idx, err := intel.Load(proj)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return intelResult{Project: proj.Name, Stale: true, StalenessReason: "no index built yet"}, nil
-		}
-		return intelResult{}, fmt.Errorf("get_intel load %s: %w", proj.Name, err)
-	}
-	stale, reason := intel.Staleness(proj, idx)
-	res := intelResult{Project: proj.Name, Stale: stale, StalenessReason: reason, Section: section}
-	switch section {
-	case "":
-		res.Index = idx
-	case "conventions":
-		c := idx.Conventions
-		res.Conventions = &c
-	case "key_symbols":
-		res.KeySymbols = idx.KeySymbols
-	case "modules":
-		res.Modules = idx.Modules
-	case "file_tree":
-		res.FileTree = idx.FileTree
-	case "recent_commits":
-		res.RecentCommits = idx.RecentCommits
-	case "open_todos":
-		res.OpenTodos = idx.OpenTodos
-	default:
-		return intelResult{}, fmt.Errorf("get_intel: unknown section %q", section)
-	}
-	return res, nil
-}
-
-// handleRefreshIntel rebuilds the index via agy, rewrites .claude/context.md, and
-// returns the fresh result. This is the deliberate write/refresh path.
-func handleRefreshIntel(ctx context.Context, proj config.Project, agy intel.AgyClient, prog *progress.Tracker) (intelResult, error) {
-	idx, err := intel.Build(ctx, proj, agy, prog)
-	if err != nil {
-		return intelResult{}, fmt.Errorf("refresh_intel build %s: %w", proj.Name, err)
-	}
-	if _, err := intel.WriteContextMD(proj.Path, intel.ToMarkdown(idx)); err != nil {
-		return intelResult{}, fmt.Errorf("refresh_intel write context %s: %w", proj.Name, err)
-	}
-	stale, reason := intel.Staleness(proj, idx)
-	return intelResult{Project: proj.Name, Stale: stale, StalenessReason: reason, Index: idx}, nil
-}
-
 const defaultRecallK = 5
 
 type recallArgs struct {
@@ -551,43 +454,6 @@ func mcpTools(a *app) []mcpserver.Tool {
 			},
 		},
 		{
-			Name:        "get_intel",
-			Description: "Return the per-project codebase intelligence index styx maintains (file tree, module summaries, conventions, key symbols, recent commits, open TODOs). Pass section to return one slice. Reports staleness; never rebuilds on read.",
-			InputSchema: getIntelSchema,
-			Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
-				var in getIntelArgs
-				if err := json.Unmarshal(raw, &in); err != nil {
-					return nil, fmt.Errorf("get_intel: invalid arguments: %w", err)
-				}
-				proj, err := resolveProjectStrict(in.Project)
-				if err != nil {
-					return nil, err
-				}
-				return handleGetIntel(ctx, proj, in.Section)
-			},
-		},
-		{
-			Name:        "refresh_intel",
-			Serial:      true,
-			Description: "Rebuild the per-project intelligence index (walk + convention sniff + agy module/key-symbol summaries) and return the fresh result. The deliberate write path.",
-			InputSchema: refreshIntelSchema,
-			Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
-				var in refreshIntelArgs
-				if err := json.Unmarshal(raw, &in); err != nil {
-					return nil, fmt.Errorf("refresh_intel: invalid arguments: %w", err)
-				}
-				proj, err := resolveProjectStrict(in.Project)
-				if err != nil {
-					return nil, err
-				}
-				ag, ok := a.channels["agy"]
-				if !ok {
-					return nil, &channel.ClassifiedError{Kind: channel.ErrKindOther, Err: errors.New("refresh_intel: agy channel unavailable")}
-				}
-				return handleRefreshIntel(ctx, proj, &agyAdapter{ch: rawChannel(ag)}, a.progress)
-			},
-		},
-		{
 			Name:        "recall",
 			Description: "Recall the top-k project-scoped long-term memories (decisions, facts, preferences) via semantic similarity with recency/confidence decay. Requires local Ollama embeddings; returns a loud error if unavailable.",
 			InputSchema: recallSchema,
@@ -645,7 +511,11 @@ func cmdMCP(a *app, args []string) error {
 	}
 	tools := withBackgroundStatus(append(mcpTools(a), conductorTools(d)...), d.reg)
 	srv := mcpserver.New("styx", mcpServerVersion, tools)
-	logStatus("mcp server ready on stdio (route, budget_status, record_usage, channel_health, get_intel, refresh_intel, recall, dispatch, dispatch_parallel, thread_status, memory_save, pipeline_run, rate_dispatch, collect)")
+	names := make([]string, 0, len(tools))
+	for _, tool := range tools {
+		names = append(names, tool.Name)
+	}
+	logStatus("mcp server ready on stdio (%s)", strings.Join(names, ", "))
 	if a.routing.Ollama.PreloadModels {
 		go preloadOllamaModels(a) // best-effort: overlaps model load with the host handshake
 	}

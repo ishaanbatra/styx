@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ishaanbatra/styx/internal/channel"
 	"github.com/ishaanbatra/styx/internal/config"
 	"github.com/ishaanbatra/styx/internal/memory"
 	"github.com/ishaanbatra/styx/internal/modelsync"
@@ -127,4 +128,18 @@ type stubEmbedder struct{}
 
 func (stubEmbedder) Embed(context.Context, string) ([]float32, error) {
 	return []float32{1, 0, 0}, nil
+}
+
+// recordingChannel is a channel stub that remembers its last request.
+type recordingChannel struct{ last channel.Request }
+
+func (r *recordingChannel) Name() string { return "rec" }
+
+func (r *recordingChannel) BudgetState(context.Context) (channel.Budget, error) {
+	return channel.Budget{}, nil
+}
+
+func (r *recordingChannel) Send(_ context.Context, req channel.Request) (channel.Response, error) {
+	r.last = req
+	return channel.Response{Text: "ok"}, nil
 }

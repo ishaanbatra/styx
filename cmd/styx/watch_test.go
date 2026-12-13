@@ -30,7 +30,7 @@ func TestWatchProjectIDMatchesREPLAliasResolution(t *testing.T) {
 		t.Fatalf("SaveProjects: %v", err)
 	}
 
-	// Run from an unrelated cwd, mirroring the finding's scenario: `styx repl
+	// Run from an unrelated cwd, mirroring the finding's scenario: `styx
 	// otherRepo` and `styx watch otherRepo` both invoked from cwd X, where X
 	// is neither otherRepo's path nor a registered project.
 	cwd := t.TempDir()

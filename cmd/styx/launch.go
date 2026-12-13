@@ -195,7 +195,7 @@ func ensureInteractiveTTY() error {
 	if stdinIsTTY() {
 		return nil
 	}
-	return fmt.Errorf("the conductor needs an interactive terminal (stdin is not a TTY); use a verb like `styx research` or `styx \"<task>\"` for scripted runs")
+	return fmt.Errorf("the conductor needs an interactive terminal (stdin is not a TTY); run `styx` from a terminal, or `styx mcp` to attach the toolbelt to another host")
 }
 
 // resolveLaunchTarget mirrors newREPLSession's seed resolution (repl.go): an

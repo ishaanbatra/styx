@@ -811,20 +811,6 @@ silently falls back to the cwd when an explicit target was given and failed.
 it as `resolveGlobalTarget(arg)`, combining a verb's positional target with the
 global flags.
 
-## Intel (internal/intel)
-
-Builds a per-project codebase index (`~/.config/styx/state/intel/<id>/
-index.json`, schema-versioned): file tree, module map + purposes, conventions,
-key symbols, recent commits, TODOs, external deps. Module summaries and key
-symbols come from agy calls with per-call timeouts. Staleness: >5 commits or
->7 days triggers auto-refresh in plan/build flows. `Staleness(proj, idx)`
-reports staleness for an already-loaded index without re-reading from disk
-(same age-then-commits rule); `IsStale(proj)` wraps it for callers that only
-have a project, loading the index first. `render.go` renders the
-index to markdown and writes `<project>/.claude/context.md` (or
-`context.styx.md` + `@import` when a user-authored context.md exists) so
-Claude Code auto-loads project context.
-
 ## Graph (`internal/graph/`)
 
 Keeps per-project **graphify** knowledge graphs fresh. Wraps the external
@@ -1038,296 +1024,33 @@ run during planning (so a dry run still requires ollama to be reachable and
 still surfaces the same loud failure if it isn't), but the store is never
 mutated and retrospectives stay unconsumed for the next real pass.
 
-## Pipelines (internal/pipeline + cmd/styx/auto.go)
+## Ship (cmd/styx/ship.go, cmd/styx/pr_draft.go, internal/execute, internal/prdraft, internal/pipeline)
 
-`styx auto <goal>` runs 7 stages: research → intel → plan → execute → test →
-review → ship. State persists at `<project>/.styx/runs/<run-id>/state.json`
-after every stage; a lock file prevents concurrent runs; `auto --resume`
-re-enters at the first non-completed stage. `State.Version` (additive,
-`omitempty`, current value `StateVersion = 1`) records the schema generation;
-`LoadState` normalizes missing/zero versions to `StateVersion` on read so
-pre-v1 `state.json` files load without error — the forward-compat contract
-for `--resume`. Stage behaviors are closures on
-`Runner` injected by `auto.go` (e.g. `RunReview` = git diff → synthesized
-claude+codex review → `research.Parse` counts blocking/important findings and
-logs when parsing degrades to the raw-text fallback; failed reviews loop through
-fix attempts via `execute.Apply`). Each review attempt's raw findings are
-persisted atomically to `styx/reviews/<run-id>-attempt-<n>.md` so an exhausted
-fix-loop is diagnosable, and after every fix attempt any dirty worktree is
-committed as `fix(review): apply review fixes (attempt N)` (with the
-attribution trailer) — re-review diffs committed work only, so an
-uncommitting fix agent would otherwise make convergence impossible and later
-trip ship's clean-tree preflight. The execute and fix-loop stages route through
-the `implement` verb: `implementOptions` resolves the channel (codex for
-well-scoped work, claude for `complex` goals) and injects it into
-`execute.Options.Channel` — except claude, which is left nil so `Apply` uses its
-built-in live-streaming claude path.
+`styx ship` and the conductor's `pipeline_run ship` publish the current
+branch's committed work. `runShip` parses flags (`--base`, `--no-pr`,
+`--no-push`, free-form goal), resolves the project, runs `shipPreflight`
+(clean tree, a branch that is not the base, commits ahead of it), drafts the
+PR unless a skip flag makes the path model-free, and hands off to
+`execute.Ship`.
 
-The ship closure only drafts when PR publication will actually run (neither
-`--no-pr` nor `--no-push`). `internal/prdraft` builds a deterministic context
-packet from pipeline state plus a base-branch diff: base name, commits, touched
-paths, numstat, issue/test references, risk flags, allowlisted labels, and
-explicit test/review check states. `BuildContext` retains default-branch
-semantics; the additive `BuildContextWithBase` accepts an explicit base for the
-standalone stacked-branch path. A completed stage with `SkippedReason` is
-represented and rendered as skipped, never as successful. Pipeline-owned
-checks, draft policy, issue-linking lines, and core labels are not part of
-either model output schema. Ambiguous issue references render as related links
-rather than automatic closing directives, and failure to collect git evidence
-forces a draft PR.
-
-`styx ship [--base <branch>] [--no-pr] [--no-push] [goal...]` is the standalone
-publication path for work that is already committed on the current branch. It
-resolves the cwd/global target and uses `prdraft.DefaultBranch` unless the
-CLI-only `--base` flag selects a stacked-branch base; MCP `pipeline_run ship`
-intentionally does not expose that option. Before any side effect, ship refuses
-an unresolvable explicit base, the selected base branch itself, a dirty
-worktree, or a branch with no commits ahead of the selected base. With full
-publication it passes a minimal in-memory `pipeline.State{Goal, Branch}`
-through the same bounded PR drafter, so test and review checks truthfully
-render as not run; `--no-pr` and `--no-push` skip drafting entirely and stay
-model-free. The resulting title, body, draft flag, and labels flow through
-`execute.Ship`, with the PR URL or a push-skipped/PR-skipped note printed as the
-command result. If PR creation was attempted but failed, the pushed branch
-remains a graceful success, but the CLI prints the metadata error and an
-explicit PR-creation-failed result rather than calling it skipped.
-
-`cmd/styx/pr_draft.go` runs `pr.title` and `pr.body` independently through
-`internal/microtask`: primary, at most one lazily resolved fallback, then a
-deterministic static value. PR titles use strict JSON directly; PR bodies first
-remove an optional whole-response Markdown code fence and one enclosing
-angle-bracket wrapper, then retain strict decoding. Length/shape checks,
-evidence-grounding, contradiction checks, secret-like text rejection, and
-label allowlisting validate model prose. A check with zero attempts renders
-as `not run`, while an attempted failure retains its attempt count. Every
-transport attempt writes usage;
-successful sends remain usage successes even when their prose fails validation,
-so validation cannot open an operational channel breaker. Outcomes separately
-carry validation error kinds plus `verb:<verb>`, `escalated`, and
-`static-fallback` signals as applicable, and use `<run-id>:<verb>` as a rateable
-task reference.
-
-## Research (internal/research, internal/brief)
-
-Convergence loop: drafter (agy) drafts, critic (codex) critiques as structured
-`Critique{Blocking, Important, Nits}`. Only BLOCKING findings gate convergence;
-IMPORTANT findings and nits remain quality signals. The loop also converges when
-the critic repeats the same normalized blocking objections for two consecutive
-rounds, detects draft oscillation by hash comparison, and caps at 6 graded
-drafts without generating an ungraded final revision. Empty, too-short, or
-collapsed revisions retry once, then retain the prior work and end early. Every
-exit selects the graded draft with the fewest blocking findings (then fewest
-important findings, then latest), and the rendered brief preserves unresolved
-critic dissent. The command routes drafter and critic separately and passes each
-decision's model and optional effort through `channel.Request`. `Parse` accepts
-strict JSON, embedded JSON, or keyword sections, and falls back to treating
-garbage as one IMPORTANT finding (never silently converges); parse fallback
-errors are surfaced through progress/status instead of being swallowed.
-`deep.go` extracts cited URLs, fetches (80KB cap), and appends a Sources
-Appendix. Before fetching, `hostBlocked` rejects non-http(s) schemes and
-private/loopback/link-local hosts (SSRF guard on the citation chaser, e.g.
-`169.254.169.254` cloud metadata, `127.0.0.1`, RFC1918 ranges, `.local`); the
-`ChaseSources` loop reports a blocked URL as a distinct "skipped" outcome
-(never silently) alongside its existing succeeded/failed narration and
-tallies. `hostBlocked` only vets the initial URL, so `curlFetch` (the
-extracted curl invocation used by `AgySummarizer`) runs curl with
-`--max-redirs 0`: a page that 302s to a private/loopback/link-local host
-(bypassing the guard) makes curl fail hard (exit 47) instead of silently
-returning the redirect target's body, so a redirect always surfaces as a
-fetch failure, never a silent success with wrong content. The truncated page
-body is embedded in the summarize prompt via
-`buildSummarizePrompt`, fenced between `BEGIN UNTRUSTED CONTENT`/
-`END UNTRUSTED CONTENT` markers with an explicit instruction to treat it as
-data, not instructions (prompt-injection mitigation: fetched pages are
-attacker-controlled input). `brief` atomically writes timestamped
-briefs/reports/plans into the project's configured dirs and resolves the most
-recent brief.
-
-## Debug (internal/debug, cmd/styx/debug.go)
-
-`styx debug [--test <name>] [--file <hint>]... <bug>` runs the normal read-only
-**ultraFerdDebug** pathway. The routed sweeper receives the project as
-`WorkingDir` but never receives `channel.Request.Write`; it reads broadly and
-returns a markdown debug brief with symptom, file:line evidence, ranked
-hypotheses, a described minimal fix, and open questions.
-
-`styx debug --log <file...> [-- <failure description>]` is the failure-triage
-entry mode. `--log` accepts one or more regular log/test-output files (the
-repeatable `--log=<file>` form leaves following words available as the optional
-description). Paths are normalized and deduplicated. The sweep still routes
-through `debug.sweep` and receives the repository as `WorkingDir`; each log is
-also carried as a path-only `channel.Attachment`, while parent directories for
-logs outside the repository are attached through `Request.ExtraRoots` →
-`--add-dir`. Log contents are never read into or interpolated into the prompt.
-The agy prompt instead names the files and requires corpus accounting,
-root-cause clustering, deduplication, and a repository `file:line` code trace
-for every cluster.
-
-Read-only is enforced by the claude/codex channels but NOT by agy — its
-headless CLI auto-approves tool use and has no read-only mode (verified
-empirically: `--sandbox` restricts the terminal, not file writes) — so
-`cmdDebug` applies the same conductor-side tree guard to both entry modes: it
-snapshots `git status --porcelain` before the sweep, re-checks right after it
-(inside the `PersistBrief` hook, before reviews), and any paths the sweep
-touched are narrated loudly and recorded in `Report.SweepDirtied`, which
-renders as a warning section at the top of the report. That expensive brief
-is atomically persisted under the project's `DebugDir` (default `styx/debug`)
-before review starts.
-
-In normal diagnosis mode, Codex and Claude review the brief concurrently and
-independently: Codex checks cited-code misreads, while Claude checks whether the
-proposed cause/fix is fundamental. Log mode scales this down to exactly one
-Codex turn, whose lens checks failure coverage, cluster boundaries, and claimed
-code traces; it neither routes nor invokes `debug.review.claude`. All reviewers
-produce the `research.Critique` JSON shape. Reviewer errors remain visible in
-the report instead of discarding the sweep. Go code computes the verdict
-without another model call: any BLOCKING finding makes it low-confidence and
-unconfirmed; IMPORTANT-only findings make it medium; clean required reviews
-make it high. Each invoked role records a correlated `budget.Event`, and the
-command records one read-risk outcome on success or failure.
-
-The final `# ultraFerdDebug report` contains the mode, input log paths when
-applicable, the brief, the required raw review(s), and the deterministic
-verdict, then is atomically written beside the recoverable brief and
-best-effort indexed as `memory.KindBrief`. This diagnosis pathway does not use
-the auto pipeline lock or `state.json`, so its state shape cannot affect
-`auto --resume`. `debug --review-only <brief> [bug]` is the normal mode's
-recovery path: it skips the sweep and reruns only the two cheap reviews plus
-verdict; combining it with `--log` is rejected.
-
-## Dead code (internal/deadcode, cmd/styx/dead_code.go)
-
-`styx dead-code [path]` performs one read-only repository sweep for unused
-files, functions, and imports. The optional path must resolve to a regular file
-or directory inside the active project (including after symlink resolution);
-it scopes agy's attention while verification still searches the whole project
-for callers. The command routes the sweep through `dead-code`, passes the
-project as `WorkingDir`, forwards the pinned agy model, and never sets
-`channel.Request.Write`.
-
-The sweep prompt requires one JSON object whose `findings` entries carry a
-`file|function|import` kind, exact searchable symbol, repo-relative definition
-path and 1-based line, and rationale. `ParseFindings` accepts strict JSON,
-fenced JSON, or an embedded object defensively. It validates each entry
-independently, caps the accepted input at 500, and turns malformed output,
-invalid entries, missing definitions, and scan errors into report warnings;
-garbage never panics or aborts an otherwise completed sweep.
-
-Because agy's headless CLI can write despite the read-only prompt, `cmdDeadCode`
-reuses `gitTreeState`/`treeStateDiff`: it snapshots immediately before the
-sweep and compares in the pathway's `AfterSweep` hook immediately after agy
-returns, before deterministic verification or Codex. New porcelain entries are
-narrated and rendered as `SweepDirtied` warnings.
-
-`Verify` walks the project once (excluding `.git` and binary files), searches
-each accepted symbol using Unicode identifier boundaries, and excludes only
-the reported definition file+line. No remaining whole-word reference marks a
-finding `CONFIRMED`; one or more references conservatively marks it `REFUTED`,
-with deterministic sorted `path:line` evidence. If any findings are confirmed,
-exactly one read-only Codex turn receives the first five as a bounded sample and
-checks reflection, registration, generated uses, build tags, interfaces, and
-entry-point semantics. With no confirmed findings the review is skipped;
-review failure is retained in the report instead of discarding verification.
-
-The final report includes warnings, tree-guard results, every deterministic
-status/reference, the Codex response or failure, and raw agy JSON. It is written
-atomically through `brief.WriteReport` under `styx/dead-code/`. Sweep and review
-calls share a run id in budget usage, and completion records a read-risk
-outcome on success or failure. The pathway has no pipeline lock or resumable
-state.
-
-`internal/modeljson.Candidates` is the shared defensive recovery seam used by
-dead-code, map-impact, and cross-repo for strict, fenced, or embedded model
-JSON; each pathway still owns and validates its concrete schema. Their command adapters
-share `readPathwayChannelAdapter`, which forwards routed model/effort and
-records correlated sweep/review usage without enabling writes; cross-repo adds
-only its validated repository roots through the adapter's `ExtraRoots` copy.
-
-## Impact mapping (internal/mapimpact, cmd/styx/map_impact.go)
-
-`styx map-impact <symbol|file|diff-spec>` performs one read-only repository-wide
-dependency and change-impact trace. Exactly one input is required. An existing
-regular file inside the active project (after symlink resolution) is classified
-as a file; otherwise a value accepted by `git diff --name-only <value> --`
-(including a ref such as `HEAD~1` or a range) is classified as a diff; remaining
-values are symbols. Directories, outside-project files, empty inputs, and
-flag-shaped inputs are rejected.
-
-The sweep routes through `map-impact`, uses the project as `WorkingDir`, forwards
-the pinned agy model, and never sets `channel.Request.Write`. Its prompt requires
-one JSON object with a `findings` array. Every finding is a directed dependency
-edge with repo-relative, 1-based `source` and `dependent` sites, named symbols,
-a relationship, `direct|transitive` impact, and evidence rationale. Parsing is
-defensive and capped at 500 entries; malformed entries become warnings while
-valid edges are re-encoded into a canonical machine-readable report section;
-the original raw sweep is retained separately for auditability.
-
-Because agy cannot enforce read-only behavior, `cmdMapImpact` snapshots
-`gitTreeState` immediately before the sweep and invokes `treeStateDiff` in
-`AfterSweep` immediately after it returns, before review. Dirtied paths are
-narrated and rendered prominently. If valid edges exist, exactly one read-only
-Codex turn spot-checks the first five, asking whether each cited dependent site
-actually references or relies on the cited source; it returns per-edge
-VERIFIED/REFUTED/UNCERTAIN judgments. Review errors remain in the artifact, and
-no valid edges skips the review.
-
-The final report records the classified input, parser/tree warnings, every
-structured edge, the bounded Codex review, and raw agy JSON. `brief.WriteReport`
-writes it atomically under `styx/map-impact/`. Sweep and review share a run id,
-completion records a read-risk outcome on success or failure, and the pathway
-has no pipeline lock or resumable state.
-
-## Cross-repository links (internal/crossrepo, cmd/styx/cross_repo.go)
-
-`styx cross-repo <root2> [root3...] [-- <question>]` analyzes concrete
-producer/consumer relationships across the active repository and exactly the
-additional git repository roots named before `--`. Every root is resolved
-through symlinks, must name a git top-level directory exactly, and is
-deduplicated. Styx refuses the home directory, `.git`, `.ssh`, known cloud/CLI
-credential directories, keyrings, and keychains before any model is invoked.
-This keeps the agy mount set to the smallest explicitly requested set.
-
-The sweep routes through the seeded `cross-repo` rule, forwards the pinned agy
-model, uses the primary repository as `WorkingDir`, and copies only the other
-validated roots into `channel.Request.ExtraRoots`; the same roots are available
-to one read-only Codex review turn. The agy prompt requires a single JSON
-`findings` object with exact mounted-root strings, repository-relative producer
-and consumer sites, a relationship, contract, and evidence. Parsing uses
-`modeljson.Candidates`, validates each entry independently, caps consideration
-at 500, rejects unknown/same roots and escaping paths, and preserves canonical
-machine-readable findings separately from raw model output.
-
-Because agy cannot enforce read-only access, the command snapshots
-`gitTreeState` for every mounted root before the sweep and diffs every root in
-the mandatory `AfterSweep` hook immediately after it returns. Any changed root
-or post-sweep guard error is a hard failure: parsing and Codex are skipped,
-success is refused, and a loud forensic report identifies the affected root and
-porcelain paths. With a clean guard and valid findings, exactly one Codex turn
-spot-checks the first five producer/consumer links. The final report includes
-all roots, parser warnings, canonical JSON findings, the Codex result or error,
-and raw agy output; `brief.WriteReport` writes it atomically under
-`styx/cross-repo/`. Sweep and review share one run id and the completed command
-records a read-risk outcome on success or failure.
-
-## Execute (internal/execute)
-
-`Apply` applies a plan autonomously with an "implement this plan" prompt. When
-`Options.Channel` is set (the router picked codex for `implement`), it routes
-through that channel with `Write: true` and captures output; when nil it uses
-the built-in claude path (`--dangerously-skip-permissions -p`), which streams
-claude's stderr live. `Ship` handles commit/push/PR (via `gh`), honoring
-`--no-pr`/`--no-push`. For PR publication, callers may supply drafted title,
-body, draft state, labels, and an optional `BaseBranch`; `Ship` owns the final
-`gh pr create` arguments, appends `--base <branch>` only when that option is
-set, and appends styx attribution to the body. Label edits are best-effort
-metadata after creation: failures are reported in `MetadataErrors` without
-erasing the created or recovered PR URL. If create reports an existing PR,
-`Ship` recovers its URL with `gh pr view` before applying labels. Both the auto
-pipeline's ship stage and standalone `cmdShip` call this same publication
-boundary; `cmdShip` performs its branch/worktree/ahead preflight first. A
-failed `gh pr create` still degrades gracefully after the push: recovery with a
-successful `gh pr view` remains silent, while a failed recovery is always
-recorded in `MetadataErrors` rather than swallowed.
+- `internal/execute` is now only publication: `Ship(ctx, ShipOptions)` pushes
+  the branch and creates the PR with `gh` (recovering an already-open PR's URL
+  when creation reports one exists), applies allowlisted labels best-effort,
+  and appends the styx attribution footer to the body. Failures after a
+  successful push are surfaced as `MetadataErrors`, not swallowed.
+- `internal/prdraft` builds the deterministic PR context packet from git
+  facts (`BuildContext` / base-aware variant), validates model prose against
+  the diff, and renders the final title/body with truth-rendered test/review
+  status and a static fallback.
+- `cmd/styx/pr_draft.go` runs the two bounded prose microtasks (`pr.title`,
+  `pr.body`) through `internal/microtask`, routed by `internal/router` — the
+  only remaining consumer of the routing rules — and records each attempt as
+  a usage row and outcome.
+- `internal/pipeline` is reduced to the run record those packages share:
+  `State`/`Stage` (goal, branch, per-stage outcome), `NewState`, and
+  `NewRunID` (also used to mint run-ids for conductor dispatch attribution).
+  The staged `styx auto` runner, its lock, and `.styx/runs/` persistence are
+  gone; `ship` builds a `State` in memory.
 
 ## Attribution (internal/attribution)
 

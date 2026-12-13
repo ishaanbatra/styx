@@ -1,7 +1,9 @@
 package main
 
-const defaultRoutingTOML = `# Styx routing rules.  Edit freely; first match wins.
-# Use 'styx route --explain <verb> "..."' to see why a route was chosen.
+const defaultRoutingTOML = `# Styx configuration: budgets, local models, conductor settings, and the
+# routing rules for styx's own model calls (PR title/body drafting in ship).
+# Edit freely; within the rules, first match wins. Which CLI handles a
+# dispatch is the conductor's call, steered by ~/.config/styx/guidance.md.
 
 [budget]
 claude.cap_pct           = 80
@@ -29,92 +31,6 @@ preload_models = false
 [memory]
 guard = true
 
-# ── research ──
-[[rule]]
-verb = "research"
-use  = "agy:Gemini 3.1 Pro (High)"
-fallback = ["ollama:qwen2.5-coder:7b"]
-
-[[rule]]
-verb = "research.critic"
-use  = "codex"
-# effort: low|medium|high|xhigh|max (claude); codex maps to model_reasoning_effort
-effort = "high"
-fallback = ["ollama:qwen2.5-coder:7b"]
-
-# ── plan ──
-[[rule]]
-verb = "plan"
-signals = ["complex"]
-use  = "claude:opus"
-fallback = ["claude:sonnet", "codex"]
-
-[[rule]]
-verb = "plan"
-use  = "claude:sonnet"
-fallback = ["codex", "ollama:qwen2.5-coder:7b"]
-
-# ── implement (autonomous code application from a plan) ──
-# A detailed plan already exists by this point, so the work is well-scoped:
-# codex is the primary implementer ("faster to a first diff"). Ambiguous /
-# multi-file architectural work (the "complex" signal) stays on claude, which
-# reasons more before acting. claude is always the fallback.
-[[rule]]
-verb = "implement"
-signals = ["complex"]
-use  = "claude:sonnet"
-fallback = ["codex", "claude:opus"]
-
-[[rule]]
-verb = "implement"
-use  = "codex"
-fallback = ["claude:sonnet"]
-
-# ── build (interactive) ──
-[[rule]]
-verb = "build"
-use  = "claude:interactive"
-fallback = ["codex:interactive"]
-
-# ── review (parallel) ──
-[[rule]]
-verb = "review"
-parallel = ["claude:sonnet", "codex"]
-synthesize_with = "claude:sonnet"
-
-# ── debug (ultraFerdDebug: agy sweep, codex+claude review) ──
-[[rule]]
-verb = "debug.sweep"
-use  = "agy:Gemini 3.1 Pro (High)"
-fallback = ["claude:sonnet"]
-
-[[rule]]
-verb = "debug.review.codex"
-use  = "codex"
-effort = "high"
-
-[[rule]]
-verb = "debug.review.claude"
-use  = "claude:sonnet"
-
-# ── dead-code (agy sweep, deterministic grep, codex spot-check) ──
-[[rule]]
-verb = "dead-code"
-use  = "agy:Gemini 3.1 Pro (High)"
-fallback = ["claude:sonnet", "codex"]
-
-# ── map-impact (agy dependency trace, codex edge spot-check) ──
-[[rule]]
-verb = "map-impact"
-use  = "agy:Gemini 3.1 Pro (High)"
-fallback = ["claude:sonnet", "codex"]
-
-# ── cross-repo (agy multi-root link trace, codex spot-check) ──
-[[rule]]
-verb = "cross-repo"
-use  = "agy:Gemini 3.1 Pro (High)"
-fallback = ["claude:sonnet", "codex"]
-
 # ── PR drafting (bounded local prose, one cheap-cloud fallback) ──
 [[rule]]
 verb = "pr.title"
@@ -137,48 +53,6 @@ fallback = ["codex"]
 verb = "pr.body"
 use  = "mlx:mlx-community/Qwen2.5-Coder-7B-Instruct-4bit"
 fallback = ["ollama:qwen2.5-coder:7b", "claude:haiku"]
-
-# ── grunt / think ──
-[[rule]]
-verb = "grunt"
-signals = ["trivial"]
-use  = "mlx:mlx-community/Qwen2.5-Coder-7B-Instruct-4bit"
-fallback = ["ollama:qwen2.5-coder:7b"]
-
-[[rule]]
-verb = "grunt"
-use  = "mlx:mlx-community/Qwen2.5-Coder-7B-Instruct-4bit"
-fallback = ["ollama:qwen2.5-coder:7b"]
-
-[[rule]]
-verb = "think"
-signals = ["deep"]
-use  = "claude:sonnet"
-
-[[rule]]
-verb = "think"
-use  = "ollama:qwen2.5-coder:7b"
-
-# ── explain / summarize / critique ──
-[[rule]]
-verb = "explain"
-signals = ["large_context"]
-use  = "agy:Gemini 3.1 Pro (High)"
-fallback = ["claude:sonnet"]
-
-[[rule]]
-verb = "explain"
-use  = "ollama:qwen2.5-coder:7b"
-
-[[rule]]
-verb = "summarize"
-use  = "agy:Gemini 3.1 Pro (High)"
-fallback = ["claude:sonnet", "ollama:qwen2.5-coder:7b"]
-
-[[rule]]
-verb = "critique"
-use  = "codex"
-fallback = ["claude:sonnet", "ollama:qwen2.5-coder:7b"]
 
 # ── model discovery ──
 [models]
@@ -204,7 +78,7 @@ haiku  = "haiku"
 [conductor]
 # interactive host CLI: claude | codex
 host = "claude"
-# ship confirmation for dispatch(risk=ship) / pipeline_run auto:
+# ship confirmation for dispatch(risk=ship) / pipeline_run ship:
 # handshake (token relay, default) | tty (prompt on /dev/tty) | off
 ship_gate = "handshake"
 # host-hook enforcement of dispatch-over-inline routing in conductor sessions:

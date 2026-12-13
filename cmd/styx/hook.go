@@ -32,7 +32,7 @@ import (
 // redirectReason is the message relayed to the conductor on a deny. It names
 // the recorded paths so "I really need this" still resolves through a channel
 // styx sees and bills, rather than the unrecorded inline path.
-const redirectReason = "Route this through styx: pipeline_run research (writes a cited brief) or dispatch cli=claude/codex/agy — it rides a separate subscription and is recorded. Inline WebSearch/WebFetch/Task burns this session's claude quota invisibly."
+const redirectReason = "Route this through styx: dispatch cli=agy/codex/claude (ask for a written brief with sources when it is research) — it rides a separate subscription and is recorded. Inline WebSearch/WebFetch/Task burns this session's claude quota invisibly."
 
 // hookInput is the subset of Claude Code's hook stdin payload styx reads.
 type hookInput struct {
@@ -147,14 +147,14 @@ func isLocalHost(host string) bool {
 func postToolNudge(in hookInput) (string, bool) {
 	switch in.ToolName {
 	case "WebSearch", "WebFetch", "Task":
-		return "styx: prefer pipeline_run research or dispatch for this — inline runs on this session's claude quota and isn't recorded.", true
+		return "styx: prefer dispatch for this — inline runs on this session's claude quota and isn't recorded.", true
 	case "Bash":
 		if bashFetchesExternally(in.ToolInput) {
-			return "styx: an external fetch via Bash runs on this session's claude quota inline — prefer pipeline_run research or dispatch.", true
+			return "styx: an external fetch via Bash runs on this session's claude quota inline — prefer dispatch.", true
 		}
 	}
 	if strings.HasPrefix(in.ToolName, "mcp__") && mcpWebPattern.MatchString(in.ToolName) {
-		return "styx: MCP web tools run inline on this session's quota — prefer pipeline_run research or dispatch.", true
+		return "styx: MCP web tools run inline on this session's quota — prefer dispatch.", true
 	}
 	return "", false
 }

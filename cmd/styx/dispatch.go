@@ -281,22 +281,10 @@ func dispatch(verb string, args []string) error {
 		return cmdUpdate(args)
 	case "project":
 		return cmdProject(args)
-	case "route":
-		return cmdRoute(args)
 	case "budget":
 		return cmdBudget(args)
 	case "doctor":
 		return cmdDoctor(args)
-	case "check":
-		return cmdCheck(args)
-	case "deep-research":
-		return cmdDeepResearch(args)
-	case "context":
-		return cmdContext(args)
-	case "execute":
-		return cmdExecuteVerb(args)
-	case "runs":
-		return cmdRuns(args)
 	case "watch":
 		// Reads the on-disk board mirror only — no app/routing/budget wiring,
 		// so it stays in this pre-loadApp switch.
@@ -314,36 +302,14 @@ func dispatch(verb string, args []string) error {
 	defer a.tracker.Close()
 
 	switch verb {
-	case "research":
-		return cmdResearch(context.Background(), a, nil, args)
-	case "debug":
-		return cmdDebug(context.Background(), a, nil, args)
-	case "dead-code":
-		return cmdDeadCode(context.Background(), a, nil, args)
-	case "map-impact":
-		return cmdMapImpact(context.Background(), a, nil, args)
-	case "cross-repo":
-		return cmdCrossRepo(context.Background(), a, nil, args)
-	case "plan":
-		return cmdPlan(a, args)
-	case "build":
-		return cmdBuild(a, args)
-	case "review":
-		return cmdReview(context.Background(), a, args)
-	case "intel":
-		return cmdIntel(context.Background(), a, args)
 	case "graphify":
 		return cmdGraphify(a, args)
 	case "learn":
 		return cmdLearn(a, args)
 	case "mcp":
 		return cmdMCP(a, args)
-	case "auto":
-		return cmdAuto(context.Background(), a, args)
 	case "ship":
 		return cmdShip(context.Background(), a, args)
-	case "grunt", "think", "explain", "summarize", "critique":
-		return cmdOneShot(a, verb, args)
 	case "launch":
 		return cmdLaunch(a, args...)
 	case "resume":
@@ -424,9 +390,8 @@ func ensureFirstRun() error {
 		}
 	}
 	// Auto-upgrade: v0.2 rewrites gemini:* -> agy, later migrations inject the
-	// implement/debug/dead-code/map-impact/cross-repo/PR-drafting rules, pin agy
-	// models, and replace exact seeded 14b Ollama targets with 7b. Changes back
-	// up routing.toml.
+	// PR-drafting rules, pin agy models, and replace exact seeded 14b Ollama
+	// targets with 7b. Changes back up routing.toml.
 	if result, err := config.UpgradeRoutingFile(routingPath); err != nil {
 		logStatus("upgrade check failed: %v", err)
 	} else {
@@ -438,9 +403,6 @@ func ensureFirstRun() error {
 		}
 		if result.MLXRewrites > 0 {
 			logStatus("auto-upgraded %d seeded PR/grunt rule(s) to MLX primary with Ollama fallback (backup at routing.v0.1.toml.bak)", result.MLXRewrites)
-		}
-		if result.ImplementInjected {
-			logStatus("auto-upgraded routing.toml with the implement verb (codex implements, claude fallback)")
 		}
 		if result.FableRestored {
 			logStatus("auto-upgraded routing.toml: restored the fable tier (suspension lifted)")
@@ -456,18 +418,6 @@ func ensureFirstRun() error {
 		}
 		if result.WatchInjected {
 			logStatus("auto-upgraded routing.toml: seeded [watch] stall_threshold_seconds=90 interval_seconds=15 ollama_enabled=true")
-		}
-		if result.DebugInjected {
-			logStatus("auto-upgraded routing.toml with ultraFerdDebug sweep and review rules")
-		}
-		if result.DeadCodeInjected {
-			logStatus("auto-upgraded routing.toml with the dead-code sweep rule")
-		}
-		if result.MapImpactInjected {
-			logStatus("auto-upgraded routing.toml with the map-impact sweep rule")
-		}
-		if result.CrossRepoInjected {
-			logStatus("auto-upgraded routing.toml with the cross-repo sweep rule")
 		}
 		if result.PRDraftInjected {
 			logStatus("auto-upgraded routing.toml with local PR title/body drafting rules")

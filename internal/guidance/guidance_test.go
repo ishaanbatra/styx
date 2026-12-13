@@ -41,7 +41,7 @@ func TestLoad(t *testing.T) {
 			"BY DEFAULT",
 			"Agent/Task subagents",
 			"budget ledger",
-			"pipeline_run research",
+			"through dispatch instead",
 		} {
 			if !strings.Contains(Seed, want) {
 				t.Errorf("seed missing %q", want)
@@ -121,7 +121,7 @@ func TestSeedV3UpgradesToCurrent(t *testing.T) {
 	if got != Seed {
 		t.Fatal("an unmodified v3 seed must upgrade to the current Seed")
 	}
-	for _, want := range []string{"background:true", "collect", "rate_dispatch"} {
+	for _, want := range []string{"background:true", "collect"} {
 		if !strings.Contains(Seed, want) {
 			t.Fatalf("current Seed must teach %q", want)
 		}
@@ -249,9 +249,41 @@ func TestSeedV5UpgradesToCurrent(t *testing.T) {
 	if got != Seed {
 		t.Fatal("an unmodified v5 seed must upgrade to the current Seed")
 	}
-	for _, want := range []string{"user-preference", "retrospective", "styx learn"} {
+	for _, want := range []string{"user-preference", "routing-preference", "retrospective"} {
 		if !strings.Contains(Seed, want) {
 			t.Fatalf("current Seed must teach %q", want)
+		}
+	}
+}
+
+// TestSeedV8UpgradesToCurrent proves an unmodified seed from before the
+// unused-feature cleanup is replaced, and that the current Seed no longer
+// points the conductor at tools and pipelines that were removed.
+func TestSeedV8UpgradesToCurrent(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	p, err := guidanceFile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(seedV8), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != Seed {
+		t.Fatal("an unmodified v8 seed must upgrade to the current Seed")
+	}
+	for _, gone := range []string{
+		"get_intel", "refresh_intel", "record_usage", "rate_dispatch",
+		"pipeline_run research", "pipeline_run auto", "styx learn",
+	} {
+		if strings.Contains(Seed, gone) {
+			t.Errorf("current Seed still mentions removed %q", gone)
 		}
 	}
 }

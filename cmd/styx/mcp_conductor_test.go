@@ -20,8 +20,6 @@ import (
 	"github.com/ishaanbatra/styx/internal/mcpserver"
 	"github.com/ishaanbatra/styx/internal/memory"
 	"github.com/ishaanbatra/styx/internal/paths"
-	"github.com/ishaanbatra/styx/internal/progress"
-	"github.com/ishaanbatra/styx/internal/router"
 	"github.com/ishaanbatra/styx/internal/shipgate"
 )
 
@@ -283,15 +281,18 @@ func TestDispatchOllamaOneShotRecordsUsage(t *testing.T) {
 	}
 }
 
-func TestPipelineRunGatesAuto(t *testing.T) {
+// TestPipelineRunRejectsRetiredPipelines proves the pipelines styx used to
+// have fail with a pointer to dispatch instead of being silently ship-gated
+// or half-run.
+func TestPipelineRunRejectsRetiredPipelines(t *testing.T) {
 	d := &conductorDeps{gate: shipgate.New(shipgate.ModeHandshake)}
-	res, err := callTool(t, d, "pipeline_run", map[string]any{"pipeline": "auto", "arg": "build the thing"})
-	if err != nil {
-		t.Fatalf("gated call must return result, not error: %v", err)
-	}
-	tok, _ := res["token"].(string)
-	if res["allowed"] == true || tok == "" {
-		t.Fatalf("auto must be ship-gated, got %v", res)
+	for _, name := range []string{"research", "review", "intel", "auto", "debug"} {
+		t.Run(name, func(t *testing.T) {
+			_, err := callTool(t, d, "pipeline_run", map[string]any{"pipeline": name, "arg": "x"})
+			if err == nil || !strings.Contains(err.Error(), "ship is the only pipeline") {
+				t.Fatalf("retired pipeline %q must error toward dispatch, got %v", name, err)
+			}
+		})
 	}
 }
 
@@ -407,49 +408,23 @@ func TestPipelineRunRejectsUnknown(t *testing.T) {
 	}
 }
 
-type slowReviewChannel struct {
-	delay time.Duration
-}
-
-func (c *slowReviewChannel) Name() string { return "slow-review" }
-func (c *slowReviewChannel) BudgetState(context.Context) (channel.Budget, error) {
-	return channel.Budget{}, nil
-}
-func (c *slowReviewChannel) Send(ctx context.Context, _ channel.Request) (channel.Response, error) {
-	select {
-	case <-ctx.Done():
-		return channel.Response{}, ctx.Err()
-	case <-time.After(c.delay):
-		return channel.Response{Text: "BLOCKING:\nNone\nIMPORTANT:\nNone\nNIT:\nNone"}, nil
-	}
-}
-
 func TestPipelineRunHeartbeatProgress(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("HOME", t.TempDir())
-	repo := initShipTestRepo(t, false)
+	repo := initShipTestRepo(t, true)
 	shipTestFeatureCommit(t, repo)
 	withShipTestTarget(t, repo)
 
-	tracker, err := budget.New(filepath.Join(t.TempDir(), "usage.db"))
-	if err != nil {
+	// A slow fake gh keeps ship running long enough to observe heartbeats.
+	binDir := t.TempDir()
+	gh := []byte("#!/bin/sh\nif [ \"$1\" = pr ] && [ \"$2\" = create ]; then\n  sleep 0.2\n  echo https://example.test/pr/17\nfi\n")
+	if err := os.WriteFile(filepath.Join(binDir, "gh"), gh, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = tracker.Close() })
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	heartbeatInterval := 5 * time.Millisecond
-	d := &conductorDeps{
-		a: &app{
-			router: router.FromConfig(config.Routing{Rules: []config.Rule{{
-				Verb: "review",
-				Use:  "ollama:test",
-			}}}, tracker),
-			tracker:  tracker,
-			channels: map[string]channel.Channel{"ollama": &slowReviewChannel{delay: 40 * time.Millisecond}},
-			progress: progress.Quiet(),
-		},
-		gate: shipgate.New(shipgate.ModeOff),
-	}
+	d := &conductorDeps{a: &app{}, gate: shipgate.New(shipgate.ModeOff)}
 	srv := mcpserver.New("styx", "test", conductorToolsWithHeartbeatInterval(d, heartbeatInterval))
 	serverInR, serverInW := io.Pipe()
 	serverOutR, serverOutW := io.Pipe()
@@ -471,7 +446,7 @@ func TestPipelineRunHeartbeatProgress(t *testing.T) {
 		scanDone <- scanner.Err()
 	}()
 
-	request := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"pipeline_run","arguments":{"pipeline":"review"},"_meta":{"progressToken":"heartbeat-test"}}}`)
+	request := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"pipeline_run","arguments":{"pipeline":"ship","arg":"publish feature"},"_meta":{"progressToken":"heartbeat-test"}}}`)
 	if _, err := serverInW.Write(append(request, '\n')); err != nil {
 		t.Fatal(err)
 	}
@@ -498,8 +473,8 @@ func TestPipelineRunHeartbeatProgress(t *testing.T) {
 				t.Fatalf("decode MCP output %q: %v", line, err)
 			}
 			if message.Method == "notifications/progress" {
-				if !strings.Contains(message.Params.Message, "review: still running") {
-					t.Errorf("progress message = %q, want review heartbeat", message.Params.Message)
+				if !strings.Contains(message.Params.Message, "ship: still running") {
+					t.Errorf("progress message = %q, want ship heartbeat", message.Params.Message)
 				}
 				progressValues = append(progressValues, message.Params.Progress)
 			}
@@ -538,69 +513,6 @@ func TestPipelineRunHeartbeatProgress(t *testing.T) {
 	}
 	if err := <-scanDone; err != nil {
 		t.Fatal(err)
-	}
-}
-
-func TestPipelineRunDebug(t *testing.T) {
-	fx := newDebugCommandFixture(t)
-	// Pre-seed the manager cache so the post-run best-effort indexing path does
-	// not need to construct agent adapters; cmdDebug itself is still exercised.
-	d := &conductorDeps{
-		a: fx.a, gate: shipgate.New(shipgate.ModeOff),
-		managers: map[string]*managed{fx.projectID: {}},
-	}
-	res, err := callTool(t, d, "pipeline_run", map[string]any{
-		"pipeline": "debug", "arg": "panic in cache",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res["done"] != true || res["pipeline"] != "debug" {
-		t.Fatalf("pipeline_run debug result = %v", res)
-	}
-	if len(fx.sweep.snapshot()) != 1 || len(fx.codex.snapshot()) != 1 || len(fx.claude.snapshot()) != 1 {
-		t.Fatal("pipeline_run debug did not execute all three roles")
-	}
-}
-
-// TestPipelineRunIntelResolvesCwdProject proves the intel branch resolves the
-// server's cwd project (the Task 6 launcher starts `styx mcp` in the project
-// dir) the same way research/review/auto resolve theirs internally, instead of
-// failing at target.Resolve with an empty alias. Full intel execution is
-// impractical to fake here, so the test asserts the call gets PAST project
-// resolution and INTO cmdIntel by hitting its controlled "agy channel not
-// registered" boundary (the app's channels map is empty).
-func TestPipelineRunIntelResolvesCwdProject(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	t.Setenv("HOME", t.TempDir())
-
-	projDir := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(projDir, ".git"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	oldWd, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chdir(projDir); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chdir(oldWd) })
-
-	d := &conductorDeps{
-		a:        &app{channels: map[string]channel.Channel{}},
-		gate:     shipgate.New(shipgate.ModeOff),
-		managers: map[string]*managed{},
-	}
-	_, err = callTool(t, d, "pipeline_run", map[string]any{"pipeline": "intel"})
-	if err == nil {
-		t.Fatal("want cmdIntel's agy-channel boundary error, got success")
-	}
-	if strings.Contains(err.Error(), "no target") || strings.Contains(err.Error(), "resolve project") {
-		t.Fatalf("intel must resolve the cwd project, failed at resolution: %v", err)
-	}
-	if !strings.Contains(err.Error(), "agy channel not registered") {
-		t.Fatalf("want cmdIntel's agy boundary, got: %v", err)
 	}
 }
 

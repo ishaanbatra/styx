@@ -8,7 +8,6 @@ package main
 // MCP tools" and the conductor spec (docs/superpowers/specs/).
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -32,7 +31,6 @@ import (
 	"github.com/ishaanbatra/styx/internal/memory"
 	"github.com/ishaanbatra/styx/internal/paths"
 	"github.com/ishaanbatra/styx/internal/pipeline"
-	"github.com/ishaanbatra/styx/internal/progress"
 	"github.com/ishaanbatra/styx/internal/project"
 	"github.com/ishaanbatra/styx/internal/shipgate"
 	"github.com/ishaanbatra/styx/internal/signals"
@@ -201,51 +199,28 @@ func (d *conductorDeps) anyLive() bool {
 	return false
 }
 
-// progressFnWriter adapts an MCP progress emitter into the io.Writer a
-// progress.Tracker narrates to (non-TTY mode: one plain line per event).
-// Each complete line becomes one notifications/progress message, so the host
-// sees "Round 2/6: critiquing draft" instead of a silent multi-minute call.
+// progressNotifier serializes MCP progress notifications for one tool call.
 // The count is dimensionless but monotonic, as MCP progress requires.
-type progressFnWriter struct {
-	mu  sync.Mutex
-	fn  func(progress float64, message string)
-	buf []byte
-	n   float64
+type progressNotifier struct {
+	mu sync.Mutex
+	fn func(progress float64, message string)
+	n  float64
 }
 
-func (w *progressFnWriter) Write(p []byte) (int, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.buf = append(w.buf, p...)
-	for {
-		i := bytes.IndexByte(w.buf, '\n')
-		if i < 0 {
-			return len(p), nil
-		}
-		line := strings.TrimSpace(strings.TrimPrefix(string(w.buf[:i]), "[styx] "))
-		w.buf = w.buf[i+1:]
-		if line == "" {
-			continue
-		}
-		w.notifyLocked(line)
-	}
-}
-
-func (w *progressFnWriter) notify(message string) {
+func (w *progressNotifier) notify(message string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.notifyLocked(message)
 }
 
-func (w *progressFnWriter) notifyLocked(message string) {
+func (w *progressNotifier) notifyLocked(message string) {
 	w.n++
 	w.fn(w.n, message)
 }
 
 // startPipelineHeartbeat keeps an otherwise-silent pipeline visible to MCP
-// hosts. It shares progressFnWriter's counter with stage narration so progress
-// values remain monotonic even when a heartbeat and narration race.
-func startPipelineHeartbeat(ctx context.Context, w *progressFnWriter, pipelineName string, interval time.Duration) func() {
+// hosts, emitting a "still running" progress notification every interval.
+func startPipelineHeartbeat(ctx context.Context, w *progressNotifier, pipelineName string, interval time.Duration) func() {
 	heartbeatCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	started := time.Now()
@@ -807,9 +782,9 @@ func conductorToolsWithHeartbeatInterval(d *conductorDeps, heartbeatInterval tim
 		{
 			Name:        "pipeline_run",
 			Serial:      true,
-			Description: "Run a styx pipeline: research | review | intel | auto | debug | ship. debug is ultraFerdDebug: an agy repository sweep plus independent codex/claude review, diagnosis-only with no edits. auto ships (branch→push→PR) and requires the confirm_token handshake. ship publishes the current branch's committed work as a validated PR (truth-rendered body, static fallback) and requires the confirm_token handshake.",
+			Description: "Run a styx pipeline. ship is the only pipeline: it publishes the current branch's committed work as a validated PR (truth-rendered body, static fallback) and requires the confirm_token handshake.",
 			InputSchema: map[string]any{"type": "object", "properties": map[string]any{
-				"pipeline":      map[string]any{"type": "string", "enum": []string{"research", "review", "intel", "auto", "debug", "ship"}},
+				"pipeline":      map[string]any{"type": "string", "enum": []string{"ship"}},
 				"arg":           map[string]any{"type": "string"},
 				"confirm_token": map[string]any{"type": "string"},
 			}, "required": []string{"pipeline"}},
@@ -822,76 +797,34 @@ func conductorToolsWithHeartbeatInterval(d *conductorDeps, heartbeatInterval tim
 				if err := json.Unmarshal(raw, &in); err != nil {
 					return nil, fmt.Errorf("pipeline_run args: %w", err)
 				}
-				switch in.Pipeline {
-				case "research", "review", "intel", "auto", "debug", "ship":
-				default:
-					return nil, fmt.Errorf("unknown pipeline %q", in.Pipeline)
+				if in.Pipeline != "ship" {
+					return nil, fmt.Errorf("unknown pipeline %q (ship is the only pipeline; use dispatch for research, review, and debugging)", in.Pipeline)
 				}
-				if in.Pipeline == "auto" || in.Pipeline == "ship" {
-					action := "pipeline:" + in.Pipeline
-					res, err := d.gate.Check(action, in.ConfirmToken)
-					if err != nil {
-						return nil, err
-					}
-					if !res.Allowed {
-						return res, nil // brain reads token+message from the result
-					}
+				res, err := d.gate.Check("pipeline:"+in.Pipeline, in.ConfirmToken)
+				if err != nil {
+					return nil, err
 				}
-				// Long pipelines narrate rounds to the host when it asked for
-				// progress (params._meta.progressToken) — a 20-minute research
-				// run must not look identical to a hang.
-				prog := d.a.progress
+				if !res.Allowed {
+					return res, nil // conductor reads token+message from the result
+				}
+				// Narrate to the host when it asked for progress
+				// (params._meta.progressToken) so a slow ship does not look
+				// identical to a hang.
 				if fn, ok := mcpserver.ProgressFn(ctx); ok {
-					progressWriter := &progressFnWriter{fn: fn}
-					prog = progress.New(progressWriter, false, false)
-					stopHeartbeat := startPipelineHeartbeat(ctx, progressWriter, in.Pipeline, heartbeatInterval)
+					notifier := &progressNotifier{fn: fn}
+					stopHeartbeat := startPipelineHeartbeat(ctx, notifier, in.Pipeline, heartbeatInterval)
 					defer stopHeartbeat()
 				}
-				switch in.Pipeline { // same calls as the REPL pipelines map (repl.go:625)
-				case "research":
-					if err := cmdResearch(ctx, d.a, prog, []string{in.Arg}); err != nil {
-						return nil, fmt.Errorf("pipeline research: %w", err)
-					}
-				case "debug":
-					if err := cmdDebug(ctx, d.a, prog, []string{in.Arg}); err != nil {
-						return nil, fmt.Errorf("pipeline debug: %w", err)
-					}
-				case "review":
-					if err := cmdReview(ctx, d.a, nil); err != nil {
-						return nil, fmt.Errorf("pipeline review: %w", err)
-					}
-				case "intel":
-					// Mirror the REPL's intel entry (cmdIntel with the focused
-					// project's name): the MCP server's "current" project is
-					// its cwd project — the launcher starts `styx mcp` in the
-					// project dir — resolved via resolveGlobalTarget exactly
-					// like research/review/auto resolve theirs internally.
-					proj, err := resolveGlobalTarget("")
-					if err != nil {
-						return nil, fmt.Errorf("pipeline intel: %w", err)
-					}
-					if err := cmdIntel(ctx, d.a, []string{proj.Name}); err != nil {
-						return nil, fmt.Errorf("pipeline intel: %w", err)
-					}
-				case "auto":
-					if err := cmdAuto(ctx, d.a, []string{in.Arg}); err != nil {
-						return nil, fmt.Errorf("pipeline auto: %w", err)
-					}
-				case "ship":
-					run, err := runShip(ctx, d.a, []string{in.Arg})
-					if err != nil {
-						return nil, fmt.Errorf("pipeline ship: %w", err)
-					}
-					return map[string]any{
-						"pipeline":        in.Pipeline,
-						"done":            true,
-						"pr_url":          run.PRURL,
-						"metadata_errors": append([]string{}, run.MetadataErrors...),
-						"note":            "artifacts under styx/research/, styx/debug/, and styx/plans/; runs ls for pipeline state",
-					}, nil
+				run, err := runShip(ctx, d.a, []string{in.Arg})
+				if err != nil {
+					return nil, fmt.Errorf("pipeline ship: %w", err)
 				}
-				return map[string]any{"pipeline": in.Pipeline, "done": true,
-					"note": "artifacts under styx/research/, styx/debug/, and styx/plans/; runs ls for pipeline state"}, nil
+				return map[string]any{
+					"pipeline":        in.Pipeline,
+					"done":            true,
+					"pr_url":          run.PRURL,
+					"metadata_errors": append([]string{}, run.MetadataErrors...),
+				}, nil
 			},
 		},
 		{

@@ -1,3 +1,5 @@
+// Package execute publishes committed work: push the branch and open (or
+// recover) a pull request via `gh`, with styx attribution on the PR body.
 package execute
 
 import (

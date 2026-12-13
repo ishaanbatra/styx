@@ -3,8 +3,6 @@ package agent
 import (
 	"context"
 	"fmt"
-	"os"
-	"os/exec"
 	"sort"
 	"strings"
 	"time"
@@ -127,7 +125,7 @@ func (m *Manager) seedMessage(th *Thread, ad Adapter, msg string) string {
 			parts = append(parts, "Context from earlier in this conversation:\n"+th.Summary)
 		} else if th.Turns == 0 {
 			parts = append(parts, fmt.Sprintf(
-				"You are the long-running %q agent thread of styx for project %s. Project context auto-loads from .claude/context.md when present.",
+				"You are the long-running %q agent thread of styx for project %s.",
 				th.Name, m.Project.Name))
 		}
 		parts = append(parts, msg)
@@ -276,47 +274,4 @@ func (m *Manager) StatusLines() []string {
 		out = append(out, fmt.Sprintf("%s (%s): %d turns, context %.0f%%", n, r.cli, r.turns, pct))
 	}
 	return out
-}
-
-// Handoff opens interactive claude on the thread's session (zoom-in), then
-// ingests a summary back into the thread and memory on exit.
-//
-// Note: claude's interactive --resume forks the session, so the post-handoff
-// summary turn sees the pre-handoff context; the ingest is best-effort.
-func (m *Manager) Handoff(ctx context.Context, threadName string) error {
-	m.Threads.mu.Lock()
-	th, ok := m.Threads.Threads[threadName]
-	m.Threads.mu.Unlock()
-	if !ok {
-		return fmt.Errorf("handoff requires an existing claude thread (got %q)", threadName)
-	}
-	th.mu.Lock()
-	cli := th.CLI
-	sid := th.SessionID
-	th.mu.Unlock()
-	if cli != "claude" {
-		return fmt.Errorf("handoff requires an existing claude thread (got %q)", threadName)
-	}
-	ad := m.Adapters["claude"]
-	args := []string{}
-	if sid != "" {
-		args = append(args, "--resume", sid)
-	}
-	cmd := exec.CommandContext(ctx, ad.Bin(), args...)
-	cmd.Dir = m.Project.Path
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("interactive claude: %w", err)
-	}
-	run := &Runner{Adapter: ad, Thread: th, WorkDir: m.Project.Path, Timeout: m.Timeout}
-	res, err := run.Send(ctx,
-		"An interactive working session on this thread just ended. Summarize what was likely accomplished and what follow-ups remain, based on this conversation so far.",
-		m.DistillModel, nil, false)
-	if err == nil && res.Text != "" {
-		th.mu.Lock()
-		th.Summary = res.Text
-		th.mu.Unlock()
-		m.saveMemory(ctx, memory.KindDistillation, res.Text, "handoff/"+threadName)
-	}
-	return m.Threads.Save()
 }

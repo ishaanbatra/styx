@@ -26,10 +26,6 @@ type pullRequestDraft struct {
 	BodyStatic  bool
 }
 
-func draftPullRequest(ctx context.Context, a *app, proj project.Project, state *pipeline.State) pullRequestDraft {
-	return draftPullRequestWithBase(ctx, a, proj, state, "")
-}
-
 func draftPullRequestWithBase(ctx context.Context, a *app, proj project.Project, state *pipeline.State, baseBranch string) pullRequestDraft {
 	var (
 		packet prdraft.Context
