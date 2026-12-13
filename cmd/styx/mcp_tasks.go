@@ -1,7 +1,6 @@
 package main
 
-// Background task registry for conductor dispatches (B1, spec
-// docs/superpowers/specs/2026-07-07-styx-async-dispatch-design.md).
+// Background task registry for conductor dispatches.
 // In-memory, mutex-guarded; goroutines derive from the MCP server's root
 // context so background work lives and dies with the `styx mcp` process —
 // no daemons. State files under ~/.config/styx/state/tasks/ mirror each
@@ -515,7 +514,7 @@ func setKey(res any, key, value string) any {
 	return m
 }
 
-// withBackgroundStatus is the piggyback decoration point (spec §Piggyback):
+// withBackgroundStatus is the piggyback decoration point:
 // every object-shaped tool result carries routine live status under "bg" and
 // unclaimed completions under the distinct "background_done" key. The name
 // avoids colliding with pipeline_run's existing boolean "done" result. Bare-

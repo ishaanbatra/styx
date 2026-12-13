@@ -121,7 +121,7 @@ func writeConductorSettings(stateDir, styxBin, mode string) (string, error) {
 
 // buildConductorSettings returns the Claude Code settings object for a route
 // gate mode. Every mode disables Claude Code's built-in co-author attribution.
-// "off" installs no hooks; "audit" installs only the PostToolUse recorder;
+// "off" installs no hooks; "audit" installs only the PostToolUse reminder;
 // anything else (i.e. "block") also installs the PreToolUse deny — a
 // fail-closed default so an unrecognized mode still enforces rather than
 // silently disabling the gate. The matcher is a coarse funnel; `styx hook`
@@ -131,7 +131,7 @@ func buildConductorSettings(styxBin, mode string) map[string]any {
 	if mode == "off" {
 		return settings
 	}
-	post := hookMatcher("Read|Grep|Bash|WebSearch|WebFetch|Task|mcp__", styxBin, "posttooluse")
+	post := hookMatcher("WebSearch|WebFetch|Task|Bash|mcp__", styxBin, "posttooluse")
 	hooks := map[string]any{"PostToolUse": []any{post}}
 	if mode != "audit" {
 		pre := hookMatcher("WebSearch|WebFetch|Task|Bash|mcp__", styxBin, "pretooluse")

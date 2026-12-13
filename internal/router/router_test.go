@@ -250,20 +250,6 @@ func TestRoute_CarriesEffort(t *testing.T) {
 	}
 }
 
-func TestExplain_DescribesPickedRule(t *testing.T) {
-	r := newRouter(
-		[]config.Rule{
-			{Verb: "plan", Use: "claude:sonnet-4-6"},
-		},
-		config.BudgetCaps{},
-		nil,
-	)
-	out := r.Explain(context.Background(), Request{Verb: "plan"})
-	if !contains(out, "claude:sonnet-4-6") || !contains(out, "rule") {
-		t.Errorf("Explain output missing expected content:\n%s", out)
-	}
-}
-
 func TestRoute_ComplexFloorDegradesToCapableChannel(t *testing.T) {
 	// plan+complex: claude:opus primary over its 80% cap. IMPORTANT: styx budget
 	// is per-CHANNEL, not per-model — so a same-channel opus->sonnet drop can never

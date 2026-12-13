@@ -18,17 +18,8 @@ import (
 	"github.com/ishaanbatra/styx/internal/mcpserver"
 	"github.com/ishaanbatra/styx/internal/memory"
 	"github.com/ishaanbatra/styx/internal/paths"
-	"github.com/ishaanbatra/styx/internal/router"
-	"github.com/ishaanbatra/styx/internal/signals"
 	"github.com/ishaanbatra/styx/internal/target"
 )
-
-type routeArgs struct {
-	Task    string   `json:"task"`
-	Verb    string   `json:"verb"`
-	Signals []string `json:"signals"`
-	Project string   `json:"project"`
-}
 
 type budgetSnapshot struct {
 	Channel       string  `json:"channel"`
@@ -40,31 +31,6 @@ type budgetSnapshot struct {
 	WeeklyPct     float64 `json:"weekly_pct"`
 	CooldownUntil string  `json:"cooldown_until,omitempty"`
 	Stale         bool    `json:"stale"`
-}
-
-type routeResult struct {
-	Channel       string         `json:"channel"`
-	Model         string         `json:"model"`
-	Effort        string         `json:"effort,omitempty"`
-	FallbackChain []string       `json:"fallback_chain"`
-	Reasoning     string         `json:"reasoning"`
-	Budget        budgetSnapshot `json:"budget"`
-	Degraded      bool           `json:"degraded"`
-
-	// v2 capability-floor fields (additive; v1 consumers ignore unknown keys).
-	ClassifiedSignals []string  `json:"classified_signals,omitempty"`
-	Floor             string    `json:"floor,omitempty"`
-	TierPlan          *tierPlan `json:"tier_plan,omitempty"`
-	BlockedByBudget   bool      `json:"blocked_by_budget"`
-	RetryAfterS       int       `json:"retry_after_s,omitempty"`
-}
-
-// tierPlan is the JSON view of router.TierPlan: the floor-clearing candidate
-// targets, the one chosen within budget, and the next higher-tier escalation.
-type tierPlan struct {
-	Acceptable []string `json:"acceptable"`
-	Chosen     string   `json:"chosen"`
-	EscalateTo string   `json:"escalate_to,omitempty"`
 }
 
 // budgetSnapshotFor reads the budget State for a channel. On error it returns a
@@ -89,74 +55,6 @@ func budgetSnapshotFor(ctx context.Context, t *budget.Tracker, channel string) b
 	return snap
 }
 
-// handleRoute picks a channel for a task using the budget-aware router and
-// returns the decision plus a budget snapshot for the chosen channel.
-func handleRoute(ctx context.Context, r *router.Router, t *budget.Tracker, a routeArgs) (routeResult, error) {
-	if a.Task == "" {
-		return routeResult{}, fmt.Errorf("route: task is required")
-	}
-	verb := a.Verb
-	if verb == "" {
-		verb = "build"
-	}
-	sigs := a.Signals
-	if len(sigs) == 0 {
-		sigs = signals.Extract(verb, []string{a.Task}, config.Project{})
-	}
-	req := router.Request{Verb: verb, Args: []string{a.Task}, Signals: sigs}
-	dec, err := r.Route(ctx, req)
-	if err != nil {
-		return routeResult{}, fmt.Errorf("route: %w", err)
-	}
-	chain := make([]string, 0, len(dec.Fallback))
-	for _, cm := range dec.Fallback {
-		chain = append(chain, cm.Channel+":"+cm.Model)
-	}
-	res := routeResult{
-		Channel:       dec.Channel,
-		Model:         dec.Model,
-		Effort:        dec.Effort,
-		FallbackChain: chain,
-		Reasoning:     r.Explain(ctx, req),
-		Budget:        budgetSnapshotFor(ctx, t, dec.Channel),
-		Degraded:      dec.Degraded,
-	}
-	// sigs is the signal slice used for routing (Extracted here when the caller
-	// omitted them). Surface it and the floor plan.
-	res.ClassifiedSignals = sigs
-	res.Floor = dec.Floor
-	res.BlockedByBudget = dec.BlockedByBudget
-	res.TierPlan = &tierPlan{
-		Acceptable: dec.TierPlan.Acceptable,
-		Chosen:     dec.TierPlan.Chosen,
-		EscalateTo: dec.TierPlan.EscalateTo,
-	}
-	if dec.BlockedByBudget {
-		res.RetryAfterS = minRetryAfter(ctx, t, dec.TierPlan.Acceptable)
-	}
-	return res, nil
-}
-
-// minRetryAfter returns the smallest positive RetryAfter across the acceptable
-// targets' channels, or 0 when none has a known retry window.
-func minRetryAfter(ctx context.Context, t *budget.Tracker, acceptable []string) int {
-	best := 0
-	for _, cm := range acceptable {
-		ch := cm
-		if i := strings.IndexByte(cm, ':'); i >= 0 {
-			ch = cm[:i]
-		}
-		s, err := t.RetryAfter(ctx, ch)
-		if err != nil || s <= 0 {
-			continue
-		}
-		if best == 0 || s < best {
-			best = s
-		}
-	}
-	return best
-}
-
 type budgetStatusArgs struct {
 	Channel string `json:"channel"`
 }
@@ -176,58 +74,6 @@ func handleBudgetStatus(ctx context.Context, t *budget.Tracker, a budgetStatusAr
 		out = append(out, budgetSnapshotFor(ctx, t, ch))
 	}
 	return out, nil
-}
-
-type recordUsageArgs struct {
-	Channel   string `json:"channel"`
-	Messages  int    `json:"messages"`
-	TokensIn  int    `json:"tokens_in"`
-	TokensOut int    `json:"tokens_out"`
-	Verb      string `json:"verb"`
-	Model     string `json:"model"`
-	Success   *bool  `json:"success"`
-	Project   string `json:"project"`
-	RunID     string `json:"run_id"`
-}
-
-type recordResult struct {
-	Recorded bool           `json:"recorded"`
-	Budget   budgetSnapshot `json:"budget"`
-}
-
-// handleRecordUsage records usage a consumer performed against a channel. The
-// budget windows count rows (one row == one message), so Messages>1 emits that
-// many rows; token totals ride the first row. Defaults: Messages=1, Success=true.
-func handleRecordUsage(ctx context.Context, t *budget.Tracker, a recordUsageArgs) (recordResult, error) {
-	if a.Channel == "" {
-		return recordResult{}, fmt.Errorf("record_usage: channel is required")
-	}
-	success := true
-	if a.Success != nil {
-		success = *a.Success
-	}
-	n := a.Messages
-	if n <= 0 {
-		n = 1
-	}
-	for i := 0; i < n; i++ {
-		ev := budget.Event{
-			Channel: a.Channel,
-			Verb:    a.Verb,
-			Model:   a.Model,
-			Success: success,
-			Project: a.Project,
-			RunID:   a.RunID,
-		}
-		if i == 0 {
-			ev.TokensIn = a.TokensIn
-			ev.TokensOut = a.TokensOut
-		}
-		if err := t.Record(ctx, ev); err != nil {
-			return recordResult{}, fmt.Errorf("record_usage: %w", err)
-		}
-	}
-	return recordResult{Recorded: true, Budget: budgetSnapshotFor(ctx, t, a.Channel)}, nil
 }
 
 type channelHealthArgs struct {
@@ -360,17 +206,6 @@ func handleRecall(ctx context.Context, proj config.Project, emb memory.Embedder,
 
 const mcpServerVersion = "0.1.0"
 
-var routeSchema = map[string]any{
-	"type": "object",
-	"properties": map[string]any{
-		"task":    map[string]any{"type": "string", "description": "The task or goal, in natural language."},
-		"verb":    map[string]any{"type": "string", "description": "Optional styx verb (plan, build, research, review). Defaults to build."},
-		"signals": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional routing signal tags; auto-derived from the task if omitted."},
-		"project": map[string]any{"type": "string", "description": "Optional project path for context."},
-	},
-	"required": []string{"task"},
-}
-
 var budgetStatusSchema = map[string]any{
 	"type": "object",
 	"properties": map[string]any{
@@ -378,39 +213,9 @@ var budgetStatusSchema = map[string]any{
 	},
 }
 
-var recordUsageSchema = map[string]any{
-	"type": "object",
-	"properties": map[string]any{
-		"channel":    map[string]any{"type": "string"},
-		"messages":   map[string]any{"type": "integer", "description": "Messages consumed (default 1)."},
-		"tokens_in":  map[string]any{"type": "integer"},
-		"tokens_out": map[string]any{"type": "integer"},
-		"verb":       map[string]any{"type": "string"},
-		"model":      map[string]any{"type": "string"},
-		"success":    map[string]any{"type": "boolean", "description": "Defaults to true."},
-		"project":    map[string]any{"type": "string"},
-		"run_id":     map[string]any{"type": "string"},
-	},
-	"required": []string{"channel"},
-}
-
-// mcpTools builds the MCP tool set bound to this app's router and tracker.
+// mcpTools builds the budget, health, and recall tools bound to this app.
 func mcpTools(a *app) []mcpserver.Tool {
 	return []mcpserver.Tool{
-		{
-			Name:        "route",
-			Description: "Choose which AI coding agent (channel) should handle a task, with budget-aware fallback. Returns the chosen channel, model, fallback chain, transparent reasoning, and the current budget snapshot.",
-			InputSchema: routeSchema,
-			Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
-				var in routeArgs
-				if len(raw) > 0 {
-					if err := json.Unmarshal(raw, &in); err != nil {
-						return nil, fmt.Errorf("route: invalid arguments: %w", err)
-					}
-				}
-				return handleRoute(ctx, a.router, a.tracker, in)
-			},
-		},
 		{
 			Name:        "budget_status",
 			Description: "Report subscription budget per channel: 5h and weekly message counts/limits, percentages, and cooldowns.",
@@ -423,20 +228,6 @@ func mcpTools(a *app) []mcpserver.Tool {
 					}
 				}
 				return handleBudgetStatus(ctx, a.tracker, in)
-			},
-		},
-		{
-			Name:        "record_usage",
-			Description: "Record that a consumer ran a channel, so styx's budget stays accurate when something other than styx executed the agent.",
-			InputSchema: recordUsageSchema,
-			Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
-				var in recordUsageArgs
-				if len(raw) > 0 {
-					if err := json.Unmarshal(raw, &in); err != nil {
-						return nil, fmt.Errorf("record_usage: invalid arguments: %w", err)
-					}
-				}
-				return handleRecordUsage(ctx, a.tracker, in)
 			},
 		},
 		{

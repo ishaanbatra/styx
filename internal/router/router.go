@@ -303,38 +303,6 @@ func buildTierPlan(acceptable []ChannelModel, chosen ChannelModel) TierPlan {
 	return tp
 }
 
-// Explain returns a human-readable trace of routing for `req`.
-func (r *Router) Explain(ctx context.Context, req Request) string {
-	d, err := r.Route(ctx, req)
-	if err != nil {
-		return "router error: " + err.Error()
-	}
-	var b strings.Builder
-	fmt.Fprintf(&b, "verb=%q signals=%v\n", req.Verb, req.Signals)
-	fmt.Fprintf(&b, "decision: %s:%s\n", d.Channel, d.Model)
-	fmt.Fprintf(&b, "reason: %s\n", d.Reason)
-	if len(d.Fallback) > 0 {
-		fmt.Fprintf(&b, "fallback: ")
-		for i, f := range d.Fallback {
-			if i > 0 {
-				b.WriteString(", ")
-			}
-			fmt.Fprintf(&b, "%s:%s", f.Channel, f.Model)
-		}
-		b.WriteString("\n")
-	}
-	if d.Parallel {
-		fmt.Fprintf(&b, "parallel targets: %v synthesize_with: %s:%s\n", d.ParallelTargets, d.SynthesizeWith.Channel, d.SynthesizeWith.Model)
-	}
-	if d.Floor != "" && d.Floor != "local" {
-		fmt.Fprintf(&b, "floor: %s\n", d.Floor)
-	}
-	if d.BlockedByBudget {
-		fmt.Fprintf(&b, "blocked: all targets >= floor %s over budget or circuit-open\n", d.Floor)
-	}
-	return b.String()
-}
-
 func (r *Router) matchRule(req Request) (int, config.Rule, bool) {
 	for i, rule := range r.Rules {
 		if rule.Verb != req.Verb {

@@ -5,10 +5,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 # Styx
 
 Go CLI that orchestrates dev work across five AI channels — claude, codex, agy
-(Antigravity), ollama, and mlx — via a hand-curated routing table with
-budget-aware fallback. Verb-first today (`styx research`, `styx auto`, …);
-evolving into a conversational REPL orchestrator (spec + plan in
-`docs/superpowers/`).
+(Antigravity), ollama, and mlx. Bare `styx` launches a conductor (Claude Code
+or Codex) with `styx mcp` attached as its toolbelt; the conductor dispatches
+work to the channels while styx tracks budgets, memory, and agent threads.
+The CLI surface is deliberately small: launch/resume, `ship`, `mcp`, and a
+few admin verbs.
 
 ## Doc tree — navigate docs first, code second
 
@@ -16,11 +17,9 @@ Each doc declares `owns:` globs in its frontmatter and is the authority on
 those files:
 
 - `docs/ARCHITECTURE.md` — owns `cmd/styx/**`, `internal/**`, `testdata/**`,
-  `eval/**`, `e2e/**`: all subsystems (channels, routing, budget, intel,
-  pipelines, research, execute, progress) and the on-disk layout
+  `e2e/**`: all subsystems (channels, agent threads, conductor MCP tools,
+  budget, memory, guidance, ship, launcher) and the on-disk layout
 - `README.md` — user-facing verb table, install, configuration paths
-- `docs/superpowers/specs/` — design specs (newest: REPL orchestrator)
-- `docs/superpowers/plans/` — task-by-task implementation plans for those specs
 
 **Drift contract (the most important rule in this file):** before editing a
 source file, load its owner doc. After editing code, update the owner doc **in
@@ -33,26 +32,35 @@ no docs. A PostToolUse hook in `.claude/settings.json` reminds you after every
 
 - **Verb dispatch** (`cmd/styx/dispatch.go`): two-tier verb switch; `loadApp()`
   wires routing + budget tracker + router + progress-decorated channels
+- **Launcher** (`internal/launcher/` + `cmd/styx/launch.go`): starts the
+  conductor host with the styx MCP config, guidance, and route-gate hooks
+- **Conductor MCP tools** (`cmd/styx/mcp*.go` + `internal/mcpserver/`):
+  `dispatch`, `dispatch_parallel`, `collect`, `thread_status`, `memory_save`,
+  `pipeline_run ship`, `budget_status`, `channel_health`, `recall`; the
+  background task registry lives in `cmd/styx/mcp_tasks.go`
+- **Agent threads** (`internal/agent/`): persistent claude/codex/agy sessions
+  with resume, distill-and-restart, and budget recording
 - **Channels** (`internal/channel/` + claude/codex/agy/ollama/mlx adapters):
   the provider abstraction; subprocess CLIs or ollama HTTP, classified errors
-- **Router** (`internal/router/` + `internal/signals/`): first-match rules
-  from `~/.config/styx/routing.toml`, signal tagging, budget degradation down
-  fallback chains
+- **Guidance** (`internal/guidance/`): the seeded, user-editable
+  `guidance.md` that steers which channel the conductor picks
 - **Budget** (`internal/budget/`): append-only sqlite usage log, 5h/weekly
   message windows, cooldowns, circuit-breaker query
-- **Intel** (`internal/intel/`): per-project codebase index rendered to
-  `<project>/.claude/context.md`
+- **Memory** (`internal/memory/`): per-project and global sqlite stores with
+  embedding recall; saved preferences are folded into guidance at launch
+- **Ship** (`cmd/styx/ship.go`, `cmd/styx/pr_draft.go`, `internal/execute/`,
+  `internal/prdraft/`): validated PR publication with model-drafted,
+  fact-checked title/body
+- **Router** (`internal/router/` + `internal/signals/`): first-match rules
+  from `~/.config/styx/routing.toml` with budget degradation down fallback
+  chains; its only caller is PR drafting
+- **Activity** (`internal/activity/` + `cmd/styx/watch.go`): live dispatch
+  board, ollama stall watcher, disk mirror for `styx watch`
 - **Graph** (`internal/graph/`): per-project graphify knowledge-graph
   freshness — wraps the external `graphify` CLI, artifacts in-repo at
   `graphify-out/`, HEAD-drift staleness, auto-built on conductor launch
-- **Pipeline** (`internal/pipeline/` + `cmd/styx/auto.go`): resumable 7-stage
-  auto flow (research → intel → plan → execute → test → review → ship)
-- **Research** (`internal/research/` + `internal/brief/`): drafter/critic
-  convergence loop, deep-mode URL chasing, briefs to disk
-- **Debug** (`internal/debug/` + `cmd/styx/debug.go`): ultraFerdDebug read-only
-  repository sweep, independent Codex/Claude reviews, deterministic report
-- **Execute** (`internal/execute/`): headless claude plan application + ship
-  (commit/push/PR)
+- **Distribution** (`internal/onboard/`, `internal/update/`, `install.sh`,
+  `install.ps1`, `.goreleaser.yaml`): first-run wizard, self-update, release
 - **Progress** (`internal/progress/`): TTY-aware `[styx]` stage narration
 
 Read `docs/ARCHITECTURE.md` for data flow and per-package detail before
@@ -63,12 +71,13 @@ touching any of these.
 - Channels are CLIs/HTTP, never SDKs — styx rides the user's existing
   subscriptions (claude/codex/agy CLIs, local ollama). Do not add API-key SDK
   clients.
-- Routing is a transparent, user-edited rules table (`routing.toml`), not an
-  LLM router. The coming REPL brain is additive; the table stays.
+- The conductor (a frontier model in Claude Code or Codex) decides which
+  channel gets which work, steered by plain-text `guidance.md`. styx does not
+  run its own LLM router; `routing.toml` holds settings plus the rules for
+  styx's own PR-drafting calls.
 - SQLite via `modernc.org/sqlite` (pure Go, no cgo). Don't switch drivers.
-- Tiered platform support: macOS first-class (Keychain secrets, ollama
-  auto-launch), Windows native (Credential Manager secrets, no auto-launch),
-  Linux best-effort (no secret store). Platform code goes behind build tags
+- Tiered platform support: macOS first-class (ollama auto-launch), Windows
+  native, Linux best-effort. Platform code goes behind build tags
   or `runtime.GOOS` checks — never inline `exec` of OS-specific tools.
 - State is files on disk (TOML/JSON/SQLite under `~/.config/styx/`), atomic
   tmp+rename writes. No daemons.
@@ -82,7 +91,7 @@ make install                            # build + copy to ~/bin/styx (backs up o
 go test ./internal/router/ -v           # one package
 go test ./internal/agent/ -run TestRunner -v   # one test
 go vet ./... && gofmt -w .              # before every commit
-go run ./cmd/styx route --explain plan "refactor the loader"  # debug routing
+make e2e                                # hermetic JSON-RPC run against `styx mcp`
 ```
 
 ## Coding standards
@@ -102,9 +111,10 @@ go run ./cmd/styx route --explain plan "refactor the loader"  # debug routing
   out to their CLIs (subscription auth lives there)
 - Never swallow errors (`x, _ :=`) — surface them through progress stages or
   wrapped returns; silent fallback caused real bugs here
-- Never write secrets to disk or env — Keychain only (`internal/config/secrets.go`)
-- Never break `styx auto --resume`: any pipeline change must keep old
-  `state.json` files loadable
+- Never write secrets to disk or env — styx stores none; it rides the CLIs'
+  own subscription auth
+- Never change `guidance.Seed` without appending the retired seed's SHA-256
+  to `retiredSeedSums`, or unedited guidance files stop upgrading
 - Never let a subprocess run unbounded — every exec gets a context with
   timeout or an interruptible signal context
 - Don't edit `~/.config/styx/routing.toml` defaults without updating

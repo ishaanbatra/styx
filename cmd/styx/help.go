@@ -26,7 +26,6 @@ VERBS
                             saved (they are folded into its guidance)
   doctor [--fix]            Preflight CLIs, capability cards, ollama models
   project ls|add|rm|rename  Manage project registry
-  migrate-secrets           One-time: move env-var secrets to macOS Keychain
   graphify <p> [--force]    Build/refresh the graphify knowledge graph (needs graphify CLI)
   graphify ls               List graph freshness per registered project
   ship [--base <branch>] [--no-pr] [--no-push] [goal...]
@@ -41,10 +40,6 @@ CONFIG
   ~/.config/styx/guidance.md       conductor guidance (you edit)
   ~/.config/styx/projects.toml     registry (auto-managed)
   ~/.config/styx/state/usage.db    usage log
-
-SECRETS
-  Stored in macOS Keychain under service "styx". Migrate from env vars with:
-    styx migrate-secrets
 `
 
 func printHelp() {

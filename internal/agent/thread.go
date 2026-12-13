@@ -17,8 +17,7 @@ import (
 // OS process. Conversation state lives in the CLI's session store (resume-
 // capable CLIs) or in Summary (styx-maintained continuity).
 //
-// mu guards the mutable fields below: background dispatch (async B1, see
-// docs/superpowers/specs/2026-07-07-styx-async-dispatch-design.md) runs a
+// mu guards the mutable fields below: background dispatch runs a
 // thread's turn on its own goroutine while a concurrent thread_status call
 // (Manager.StatusLines) can read the same *Thread at the same time — every
 // access outside of construction must hold mu.

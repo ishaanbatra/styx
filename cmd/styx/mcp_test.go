@@ -18,48 +18,20 @@ import (
 	"github.com/ishaanbatra/styx/internal/config"
 	"github.com/ishaanbatra/styx/internal/mcpserver"
 	"github.com/ishaanbatra/styx/internal/memory"
-	"github.com/ishaanbatra/styx/internal/router"
 )
 
-func testRouterAndTracker(t *testing.T) (*router.Router, *budget.Tracker) {
+func testTracker(t *testing.T) *budget.Tracker {
 	t.Helper()
 	tr, err := budget.New(filepath.Join(t.TempDir(), "usage.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { tr.Close() })
-	r := router.FromConfig(config.Routing{
-		Rules: []config.Rule{{Verb: "build", Use: "codex:gpt-5"}},
-	}, tr)
-	return r, tr
-}
-
-func TestHandleRoute_ReturnsChannelModelReasoningBudget(t *testing.T) {
-	r, tr := testRouterAndTracker(t)
-	res, err := handleRoute(context.Background(), r, tr, routeArgs{Task: "add dark mode", Verb: "build"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.Channel != "codex" || res.Model != "gpt-5" {
-		t.Fatalf("got %s:%s, want codex:gpt-5", res.Channel, res.Model)
-	}
-	if res.Reasoning == "" {
-		t.Error("expected non-empty reasoning")
-	}
-	if res.Budget.Channel != "codex" {
-		t.Errorf("budget snapshot channel = %q, want codex", res.Budget.Channel)
-	}
-}
-
-func TestHandleRoute_RequiresTask(t *testing.T) {
-	r, tr := testRouterAndTracker(t)
-	if _, err := handleRoute(context.Background(), r, tr, routeArgs{}); err == nil {
-		t.Fatal("expected error when task is empty")
-	}
+	return tr
 }
 
 func TestHandleBudgetStatus_AllChannels(t *testing.T) {
-	_, tr := testRouterAndTracker(t)
+	tr := testTracker(t)
 	out, err := handleBudgetStatus(context.Background(), tr, budgetStatusArgs{})
 	if err != nil {
 		t.Fatal(err)
@@ -70,7 +42,7 @@ func TestHandleBudgetStatus_AllChannels(t *testing.T) {
 }
 
 func TestHandleBudgetStatus_SingleChannel(t *testing.T) {
-	_, tr := testRouterAndTracker(t)
+	tr := testTracker(t)
 	out, err := handleBudgetStatus(context.Background(), tr, budgetStatusArgs{Channel: "claude"})
 	if err != nil {
 		t.Fatal(err)
@@ -80,37 +52,8 @@ func TestHandleBudgetStatus_SingleChannel(t *testing.T) {
 	}
 }
 
-func TestHandleRecordUsage_AppendsAndReflects(t *testing.T) {
-	_, tr := testRouterAndTracker(t)
-	ctx := context.Background()
-	res, err := handleRecordUsage(ctx, tr, recordUsageArgs{Channel: "claude", Messages: 3})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !res.Recorded {
-		t.Fatal("expected recorded=true")
-	}
-	st, err := tr.State(ctx, "claude")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if st.SessionCount != 3 {
-		t.Fatalf("tracker session count = %d, want 3", st.SessionCount)
-	}
-	if res.Budget.SessionCount != 3 {
-		t.Fatalf("result budget session count = %d, want 3", res.Budget.SessionCount)
-	}
-}
-
-func TestHandleRecordUsage_RequiresChannel(t *testing.T) {
-	_, tr := testRouterAndTracker(t)
-	if _, err := handleRecordUsage(context.Background(), tr, recordUsageArgs{}); err == nil {
-		t.Fatal("expected error for missing channel")
-	}
-}
-
 func TestBudgetSnapshotFor_StaleOnError(t *testing.T) {
-	_, tr := testRouterAndTracker(t)
+	tr := testTracker(t)
 	tr.Close() // closing the tracker forces State() to error
 	snap := budgetSnapshotFor(context.Background(), tr, "codex")
 	if !snap.Stale {
@@ -121,96 +64,8 @@ func TestBudgetSnapshotFor_StaleOnError(t *testing.T) {
 	}
 }
 
-func TestMCPTools_EndToEndRoute(t *testing.T) {
-	r, tr := testRouterAndTracker(t)
-	a := &app{router: r, tracker: tr}
-	srv := mcpserver.New("styx", "test", mcpTools(a))
-	in := strings.Join([]string{
-		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`,
-		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
-		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"route","arguments":{"task":"add dark mode","verb":"build"}}}`,
-	}, "\n") + "\n"
-	var out bytes.Buffer
-	if err := srv.Serve(context.Background(), strings.NewReader(in), &out); err != nil {
-		t.Fatal(err)
-	}
-	s := out.String()
-	if !strings.Contains(s, `"route"`) || !strings.Contains(s, `"budget_status"`) || !strings.Contains(s, `"record_usage"`) {
-		t.Fatalf("tools/list missing a tool: %s", s)
-	}
-	if !strings.Contains(s, "codex") {
-		t.Fatalf("route call did not return codex: %s", s)
-	}
-}
-
-func TestHandleRoute_V2Fields_ComplexClassifiedAndFloor(t *testing.T) {
-	r, tr := testRouterAndTracker(t) // rule: {Verb:"build", Use:"codex:gpt-5"} per v1 fixture
-	ctx := context.Background()
-	// No signals passed: handler must classify. "refactor" yields the "complex" signal.
-	res, err := handleRoute(ctx, r, tr, routeArgs{Task: "refactor the auth architecture", Verb: "build"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	found := false
-	for _, s := range res.ClassifiedSignals {
-		if s == "complex" {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("classified_signals = %v, want to include 'complex'", res.ClassifiedSignals)
-	}
-	if res.Floor != "sonnet" {
-		t.Fatalf("floor = %q, want sonnet for a complex task", res.Floor)
-	}
-	if res.TierPlan == nil || res.TierPlan.Chosen == "" {
-		t.Fatalf("tier_plan missing: %+v", res.TierPlan)
-	}
-}
-
-func TestHandleRoute_V2_BlockedByBudgetSetsRetryAfter(t *testing.T) {
-	tr, err := budget.New(filepath.Join(t.TempDir(), "usage.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { tr.Close() })
-	// A plan+complex rule whose only floor-clearing targets (claude, codex) are
-	// both over cap; cooldown gives a concrete retry hint.
-	ctx := context.Background()
-	if err := tr.MarkCooldown(ctx, "claude", time.Now().Add(30*time.Minute)); err != nil {
-		t.Fatal(err)
-	}
-	r := router.FromConfig(config.Routing{
-		Budget: config.BudgetCaps{
-			Claude: config.ChannelCap{CapPct: 80},
-			Codex:  config.ChannelCap{CapPct: 80},
-		},
-		Rules: []config.Rule{
-			{Verb: "plan", Signals: []string{"complex"}, Use: "claude:opus", Fallback: []string{"codex"}},
-		},
-	}, overCapBudget{}) // both claude+codex reported over cap; see helper below
-	res, err := handleRoute(ctx, r, tr, routeArgs{Task: "redesign the whole thing", Verb: "plan", Signals: []string{"complex"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !res.BlockedByBudget {
-		t.Fatalf("blocked_by_budget = false, want true when all capable channels over cap")
-	}
-	if res.Channel == "ollama" {
-		t.Fatal("blocked route returned below-floor ollama")
-	}
-	if res.RetryAfterS <= 0 {
-		t.Fatalf("retry_after_s = %d, want > 0 (claude cooldown ~30m)", res.RetryAfterS)
-	}
-}
-
-// overCapBudget reports every channel as 100% used so overCap() fires.
-type overCapBudget struct{}
-
-func (overCapBudget) UsedPct(ctx context.Context, channel string) (float64, error) { return 100, nil }
-
 func TestHandleChannelHealth_AllAndSingle(t *testing.T) {
-	_, tr := testRouterAndTracker(t)
+	tr := testTracker(t)
 	ctx := context.Background()
 	for _, kind := range []string{"5xx", "5xx", "killed"} {
 		if err := tr.Record(ctx, budget.Event{Channel: "claude", Verb: "plan", Success: false, ErrorKind: kind}); err != nil {
@@ -266,8 +121,8 @@ func (b *syncBuffer) String() string {
 }
 
 func TestMCPTools_EndToEndChannelHealth(t *testing.T) {
-	r, tr := testRouterAndTracker(t)
-	a := &app{router: r, tracker: tr}
+	tr := testTracker(t)
+	a := &app{tracker: tr}
 	srv := mcpserver.New("styx", "test", mcpTools(a))
 
 	// channel_health's handler runs a real, ctx-aware sqlite query. Since

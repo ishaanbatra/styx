@@ -49,20 +49,6 @@ func New(w io.Writer, quiet, verbose bool) *Tracker {
 	}
 }
 
-// Default returns a Tracker writing to os.Stderr.
-// quiet and verbose are read from environment variables STYX_QUIET / STYX_VERBOSE
-// (accepted values: "1" or "true").
-func Default() *Tracker {
-	quiet := envBool("STYX_QUIET")
-	verbose := envBool("STYX_VERBOSE")
-	return New(os.Stderr, quiet, verbose)
-}
-
-// Quiet returns a no-op Tracker that prints nothing.
-func Quiet() *Tracker {
-	return New(io.Discard, true, false)
-}
-
 // Stage opens a new named stage. If a stage is already active it is
 // implicitly closed (the tracker calls Done on the previous stage with an
 // empty summary before opening the new one).
@@ -281,11 +267,4 @@ func formatDuration(d time.Duration) string {
 	m := int(d.Minutes())
 	s := int(d.Seconds()) % 60
 	return fmt.Sprintf("%dm%ds", m, s)
-}
-
-// envBool returns true if the environment variable named key is set to "1"
-// or "true" (case-insensitive).
-func envBool(key string) bool {
-	v := os.Getenv(key)
-	return v == "1" || v == "true" || v == "True" || v == "TRUE"
 }

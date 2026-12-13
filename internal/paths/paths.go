@@ -31,30 +31,6 @@ func StateDir() (string, error) {
 	return filepath.Join(c, "state"), nil
 }
 
-// CacheDir returns ~/.cache/styx (or $XDG_CACHE_HOME/styx if set).
-func CacheDir() (string, error) {
-	if d := os.Getenv("XDG_CACHE_HOME"); d != "" {
-		return filepath.Join(d, appName), nil
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", fmt.Errorf("resolve home: %w", err)
-	}
-	return filepath.Join(home, ".cache", appName), nil
-}
-
-// LogDir returns the directory for log files.
-func LogDir() (string, error) {
-	if d := os.Getenv("XDG_DATA_HOME"); d != "" {
-		return filepath.Join(d, appName, "logs"), nil
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", fmt.Errorf("resolve home: %w", err)
-	}
-	return filepath.Join(home, ".local", "share", appName, "logs"), nil
-}
-
 // RoutingPath returns the absolute path to routing.toml.
 func RoutingPath() (string, error) {
 	d, err := ConfigDir()
@@ -107,15 +83,6 @@ func MemoryDir() (string, error) {
 		return "", err
 	}
 	return filepath.Join(s, "memory"), nil
-}
-
-// AuditDir returns the directory holding per-project session audit logs.
-func AuditDir() (string, error) {
-	s, err := StateDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(s, "audit"), nil
 }
 
 // ThreadsDir returns the directory holding per-project agent-thread state.

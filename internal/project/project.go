@@ -21,15 +21,6 @@ var ErrNotInGitRepo = errors.New("not inside a git repository")
 // ErrUnknown is returned when an alias is not registered.
 var ErrUnknown = errors.New("project not registered")
 
-// Current resolves the project for the current working directory.
-func Current() (Project, error) {
-	cwd, err := os.Getwd()
-	if err != nil {
-		return Project{}, fmt.Errorf("getwd: %w", err)
-	}
-	return CurrentFrom(cwd)
-}
-
 // CurrentFrom resolves the project containing dir; auto-registers if new.
 func CurrentFrom(dir string) (Project, error) {
 	root, err := findGitRoot(dir)

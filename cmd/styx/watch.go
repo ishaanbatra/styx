@@ -86,8 +86,8 @@ func cmdWatch(args []string) error {
 
 // watchStallThreshold returns the configured stall threshold
 // (routing.toml's [watch] stall_threshold_seconds) so a cross-process `styx
-// watch` flags stalls at the same duration as the in-process REPL /watch and
-// inline LiveRenderer, which both read routing.Watch.StallThreshold(). This is
+// watch` flags stalls at the same duration as the conductor's own watcher,
+// which reads routing.Watch.StallThreshold() too. This is
 // a pure TOML parse (config.LoadRouting) — no loadApp()/sqlite wiring — so
 // `watch` stays registered in dispatch.go's pre-loadApp switch. A missing or
 // broken config falls back to activity.DefaultStall (90s) silently: watch is

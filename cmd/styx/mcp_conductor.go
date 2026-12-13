@@ -5,7 +5,7 @@ package main
 // a persistent claude/codex/agy thread (or a one-shot local ollama/MLX task) and
 // inspect thread status. Ship-risk dispatches are gated by internal/shipgate
 // before any project is even resolved. See docs/ARCHITECTURE.md "Conductor
-// MCP tools" and the conductor spec (docs/superpowers/specs/).
+// MCP tools".
 
 import (
 	"context"
@@ -357,8 +357,6 @@ func finishDispatch(meta dispatchMeta, res agent.TurnResult, dispatchErr error) 
 }
 
 // managerForProject binds an already-resolved project (cached by project ID).
-// pipeline_run's research branch uses it with the server's cwd project, which
-// the pipelines themselves resolve via resolveGlobalTarget.
 func (d *conductorDeps) managerForProject(p project.Project) (*managed, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -614,7 +612,7 @@ func conductorToolsWithHeartbeatInterval(d *conductorDeps, heartbeatInterval tim
 				// instead of erroring — and observe until terminal, streaming
 				// board-derived progress. Cancellation (host Esc) detaches: the
 				// task keeps running and stays collectible; work is never lost
-				// (spec: awaited = observed background).
+				// (awaited = observed background).
 				if d.reg == nil {
 					return nil, fmt.Errorf("dispatch unavailable (no task registry)")
 				}

@@ -102,28 +102,15 @@ func TestStage_Fail_NonTTY(t *testing.T) {
 	}
 }
 
-// TestQuiet_And_NewQuiet_Identical verifies that Quiet() behaves identically
-// to New(buf, true, false) — both produce zero output.
-func TestQuiet_And_NewQuiet_Identical(t *testing.T) {
-	var buf1, buf2 bytes.Buffer
-
-	// Using Quiet() factory
-	q := progress.Quiet()
-	s1 := q.Stage("test")
-	s1.Info("info")
-	s1.Done("done")
-
-	// Using New with quiet=true
-	tr := progress.New(&buf2, true, false)
-	s2 := tr.Stage("test")
-	s2.Info("info")
-	s2.Done("done")
-
-	if buf1.Len() != 0 {
-		t.Errorf("Quiet() produced output: %q", buf1.String())
-	}
-	if buf2.Len() != 0 {
-		t.Errorf("New(buf,true,false) produced output: %q", buf2.String())
+// TestQuietTrackerPrintsNothing verifies a quiet Tracker produces no output.
+func TestQuietTrackerPrintsNothing(t *testing.T) {
+	var buf bytes.Buffer
+	tr := progress.New(&buf, true, false)
+	s := tr.Stage("test")
+	s.Info("info")
+	s.Done("done")
+	if buf.Len() != 0 {
+		t.Errorf("quiet tracker produced output: %q", buf.String())
 	}
 }
 

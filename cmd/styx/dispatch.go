@@ -273,8 +273,6 @@ func dispatch(verb string, args []string) error {
 	case "version", "--version", "-V":
 		fmt.Println("styx " + styxDisplayVersion())
 		return nil
-	case "migrate-secrets":
-		return cmdMigrateSecrets()
 	case "upgrade":
 		return cmdUpgrade()
 	case "update":

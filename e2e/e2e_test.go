@@ -169,11 +169,11 @@ func startServer(t *testing.T, extraEnv ...string) (*mcpClient, string) {
 func TestFirstContact(t *testing.T) {
 	c, _ := startServer(t)
 
-	// tools/list: all 11 tools present.
+	// tools/list: all 9 tools present.
 	resp := c.call("tools/list", nil)
 	tools, _ := resp["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 11 {
-		t.Fatalf("want 11 tools, got %d", len(tools))
+	if len(tools) != 9 {
+		t.Fatalf("want 9 tools, got %d", len(tools))
 	}
 	names := map[string]bool{}
 	for _, tool := range tools {
@@ -185,13 +185,7 @@ func TestFirstContact(t *testing.T) {
 		}
 	}
 
-	// route: pure local decision.
-	route, isErr := c.toolCall("route", map[string]any{"task": "implement the retry logic", "verb": "implement"})
-	if isErr || route["channel"] == "" {
-		t.Fatalf("route failed: %v", route)
-	}
-
-	// budget_status: all four channels.
+	// budget_status: every channel, no model call.
 	if _, isErr := c.toolCall("budget_status", map[string]any{}); isErr {
 		t.Fatal("budget_status errored")
 	}
@@ -325,17 +319,6 @@ func TestBackgroundDispatchRoundtrip(t *testing.T) {
 	}
 	if done, _ := barrier["background_done"].(string); !strings.Contains(done, "DONE: "+taskID) {
 		t.Fatalf("conductor response missing loud completion notice: %v", barrier)
-	}
-
-	// Base MCP tools go through the same decoration path.
-	route, isErr := c.toolCall("route", map[string]any{
-		"task": "summarize the finished work", "verb": "explain",
-	})
-	if isErr {
-		t.Fatalf("route errored: %v", route)
-	}
-	if done, _ := route["background_done"].(string); !strings.Contains(done, "DONE: "+taskID) {
-		t.Fatalf("base-tool response missing loud completion notice: %v", route)
 	}
 
 	// Blocking collect returns the result inline and claims it. The task is

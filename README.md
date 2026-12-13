@@ -21,10 +21,9 @@ subscription's budget, and keeps per-project memory and agent threads.
   knowledge graphs. Run `styx doctor` to see what's wired up.
 
 styx rides your existing CLI subscriptions — there are no API keys to
-configure. Platform support is tiered: macOS is the primary target (secrets
-in the Keychain, ollama auto-launched); Windows is supported natively
-(secrets in the Windows Credential Manager; start ollama yourself); Linux
-works minus a secret store (no `migrate-secrets`) and ollama auto-launch.
+configure and styx stores no secrets. Platform support is tiered: macOS is
+the primary target (ollama auto-launched); Windows is supported natively and
+Linux is best-effort (on both, start ollama yourself).
 
 ## Install
 
@@ -59,10 +58,6 @@ git clone https://github.com/ishaanbatra/styx.git
 cd styx
 ./install.sh --from-source
 ```
-
-Then migrate any plaintext secrets out of your shell rc:
-
-    styx migrate-secrets
 
 If you're upgrading from v0.1 with `gemini:*` references in routing.toml, styx
 auto-rewrites them to `agy:default` on first v0.2 startup (with a backup).
@@ -118,7 +113,7 @@ appended system prompt; Codex receives equivalent per-invocation
 `mcp_servers.styx.*` and TOML-encoded `developer_instructions` overrides, so
 neither path mutates the host's user config. Both run in the project directory
 with stdio passthrough. Extra repos are added directly with `--add-dir` and
-noted in guidance so the brain also passes them as the `dispatch` tool's
+noted in guidance so the conductor also passes them as the `dispatch` tool's
 `extra_roots`. Claude Code enforces non-`off` `route_gate` modes with hooks;
 Codex currently degrades to guidance-only routing and narrates that limitation.
 
@@ -150,7 +145,7 @@ fallback instead of using local prose.
 |---|---|
 | `graphify <project> [--force]` | Build/refresh the graphify knowledge graph for a repo (wraps the external `graphify` CLI; errors if not installed; the conductor launch path skips instead) |
 | `graphify ls` | List knowledge-graph freshness per registered project |
-| `styx watch [repo]` | Live dispatch board — per-agent heartbeat + stall flags, refreshed from a running session or `styx mcp`, in a second terminal. Defaults to the current-directory project; an explicit `repo` resolves by registered name/prefix/path the same way `styx repl [repo]` does, so `styx watch otherRepo` follows a `styx repl otherRepo` session launched from anywhere |
+| `styx watch [repo]` | Live dispatch board — per-agent heartbeat + stall flags, refreshed from a running conductor session, in a second terminal. Defaults to the current-directory project; an explicit `repo` resolves by registered name/prefix/path, so `styx watch otherRepo` follows a `styx otherRepo` session launched from anywhere |
 
 Knowledge graphs write artifacts into each repo's working tree (`graphify-out/`); recommend adding `graphify-out/` to each repository's `.gitignore` or your global git excludes.
 
@@ -160,12 +155,11 @@ Knowledge graphs write artifacts into each repo's working tree (`graphify-out/`)
 |---|---|
 | `budget` | Per-channel usage summary |
 | `prefs [ls]` / `prefs forget <id>` | List or remove the routing and user preferences the conductor saved with `memory_save`; they are folded into its guidance at every launch |
-| `doctor [--fix]` | Preflight CLIs (including optional MLX presence), capability-card drift, callable Claude tiers, and required Ollama models; MLX model pre-download is deferred |
+| `doctor [--fix]` | Preflight CLIs (including optional MLX presence), CLI flag drift, callable Claude tiers, and required Ollama models; MLX model pre-download is deferred |
 | `project ls/add/rm/rename/scan` | Manage project registry |
 | `project scan [root] [--depth N]` | Walk down from `root` (default `~`), find git repos, bulk-register them (prunes node_modules/vendor; depth default 4) |
-| `mcp` | Run styx as an MCP stdio server (JSON-RPC 2.0) exposing eleven tools to OpenClaw, Claude Code, and any MCP host (see [`docs/openclaw-integration.md`](docs/openclaw-integration.md)): `route` — pick a channel for a task (budget-aware, capability-floor-aware, with fallback chain); `budget_status` — per-channel usage/limits/cooldowns; `record_usage` — log usage a consumer ran outside styx; `channel_health` — circuit-breaker state, recent failures, error-kind buckets, cooldown; `recall` — semantic top-k recall over project + global long-term memory; plus the conductor dispatch surface: `dispatch` — send work to a persistent agent thread (claude/codex/agy) or a synchronous one-shot local Ollama/MLX task, awaited by default (or, for persistent agents only, with `background: true` as a task you `collect` later); `dispatch_parallel` — fan out an array of persistent-agent dispatches at once, awaited together, per-task results in input order; `thread_status` — list this project's persistent agent threads with turn counts and context usage, plus live/unclaimed background tasks; `collect` — fetch results by `task_id` or sweep everything finished, or set `wait: true` (optionally `timeout_s`) to block with live heartbeats until one task or all currently-outstanding tasks finish; `memory_save` — persist a durable fact, decision, todo, or routing preference to styx memory; `pipeline_run` — run the `ship` pipeline (validated PR), behind a confirm-token handshake |
+| `mcp` | Run styx as an MCP stdio server (JSON-RPC 2.0) exposing nine tools to the conductor (Claude Code, Codex, or any MCP host): `budget_status` — per-channel usage/limits/cooldowns; `channel_health` — circuit-breaker state, recent failures, error-kind buckets, cooldown; `recall` — semantic top-k recall over project + global long-term memory; plus the conductor dispatch surface: `dispatch` — send work to a persistent agent thread (claude/codex/agy) or a synchronous one-shot local Ollama/MLX task, awaited by default (or, for persistent agents only, with `background: true` as a task you `collect` later); `dispatch_parallel` — fan out an array of persistent-agent dispatches at once, awaited together, per-task results in input order; `thread_status` — list this project's persistent agent threads with turn counts and context usage, plus live/unclaimed background tasks; `collect` — fetch results by `task_id` or sweep everything finished, or set `wait: true` (optionally `timeout_s`) to block with live heartbeats until one task or all currently-outstanding tasks finish; `memory_save` — persist a durable fact, decision, todo, or routing preference to styx memory; `pipeline_run` — run the `ship` pipeline (validated PR), behind a confirm-token handshake |
 | `hook <event>` | Internal plumbing — the route-gate hook the launcher installs into conductor sessions (Claude Code invokes it, not you); denies inline WebSearch/WebFetch/Task/external-curl + MCP web tools and redirects to dispatch, per `[conductor] route_gate` |
-| `migrate-secrets` | Move env-var secrets to the platform secret store (macOS Keychain / Windows Credential Manager) |
 | `update` | Replace styx with the latest GitHub release after SHA-256 verification; Scoop/WinGet installs stay package-manager-owned |
 | `upgrade` | Re-run routing migrations manually (including seeded conductor host/task settings) |
 | `version` / `styx --version` | Print the styx version and exit |
@@ -194,8 +188,6 @@ timeout (Claude Code: `MCP_TOOL_TIMEOUT`).
 - `~/.config/styx/state/usage.db` — append-only sqlite usage log
 - `~/.config/styx/state/memory/<id>.db` — per-project memory, keyed by stable project id
 - `~/.config/styx/state/threads/<id>.json` — agent thread state, keyed by stable project id
-- Secrets live in the platform secret store (macOS Keychain service `styx` /
-  Windows Credential Manager target prefix `styx/`).
 
 The conductor host is configured in the routing file and defaults to Claude
 Code. Existing configs receive the default key through the normal idempotent

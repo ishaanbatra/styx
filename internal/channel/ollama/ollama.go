@@ -35,10 +35,7 @@ type Channel struct {
 	client    *http.Client
 }
 
-// New returns a Channel pointing at the default localhost endpoint.
-func New(keepAlive string) *Channel { return NewWithBaseURL(defaultBaseURL, keepAlive) }
-
-// NewWithBaseURL is used in tests / non-default deployments.
+// NewWithBaseURL returns a Channel for the Ollama server at base.
 func NewWithBaseURL(base, keepAlive string) *Channel {
 	return &Channel{
 		baseURL:   strings.TrimRight(base, "/"),
