@@ -203,7 +203,7 @@ func TestDispatchHappyPath(t *testing.T) {
 			channels: map[string]channel.Channel{},
 		},
 		gate:     shipgate.New(shipgate.ModeOff),
-		emb:      replEmbedder{},
+		emb:      stubEmbedder{},
 		managers: map[string]*managed{},
 		reg:      newTaskRegistry(context.Background(), 4, nil),
 	}
@@ -264,7 +264,7 @@ func TestDispatchOllamaOneShotRecordsUsage(t *testing.T) {
 			channels: map[string]channel.Channel{"ollama": &recordingChannel{}},
 		},
 		gate:     shipgate.New(shipgate.ModeOff),
-		emb:      replEmbedder{},
+		emb:      stubEmbedder{},
 		managers: map[string]*managed{},
 	}
 
@@ -701,7 +701,7 @@ func TestMemorySaveRoutesLearningKindsToGlobalStore(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	d := &conductorDeps{
 		gate:     shipgate.New(shipgate.ModeOff),
-		emb:      replEmbedder{},
+		emb:      stubEmbedder{},
 		managers: map[string]*managed{},
 	}
 	res, err := callTool(t, d, "memory_save", map[string]any{
@@ -818,7 +818,7 @@ func TestDispatchThreadAppendsOutcomeRow(t *testing.T) {
 			channels: map[string]channel.Channel{},
 		},
 		gate:     shipgate.New(shipgate.ModeOff),
-		emb:      replEmbedder{},
+		emb:      stubEmbedder{},
 		managers: map[string]*managed{},
 		reg:      newTaskRegistry(context.Background(), 4, nil),
 	}
@@ -1000,7 +1000,7 @@ func TestDispatchAwaitedQueuesBehindBusyThread(t *testing.T) {
 			tracker:  bud,
 			channels: map[string]channel.Channel{},
 		},
-		gate: shipgate.New(shipgate.ModeOff), emb: replEmbedder{},
+		gate: shipgate.New(shipgate.ModeOff), emb: stubEmbedder{},
 		managers: map[string]*managed{}, reg: reg,
 	}
 	// t1: blocking background task holding the thread.
@@ -1074,7 +1074,7 @@ func TestDispatchAwaitedDetachesOnCancel(t *testing.T) {
 			tracker:  bud,
 			channels: map[string]channel.Channel{},
 		},
-		gate: shipgate.New(shipgate.ModeOff), emb: replEmbedder{},
+		gate: shipgate.New(shipgate.ModeOff), emb: stubEmbedder{},
 		managers: map[string]*managed{}, reg: reg,
 	}
 	var handler func(context.Context, json.RawMessage) (any, error)
@@ -1186,7 +1186,7 @@ func TestBackgroundDispatchRoundtrip(t *testing.T) {
 			tracker:  bud,
 			channels: map[string]channel.Channel{},
 		},
-		gate: shipgate.New(shipgate.ModeOff), emb: replEmbedder{},
+		gate: shipgate.New(shipgate.ModeOff), emb: stubEmbedder{},
 		managers: map[string]*managed{},
 		reg:      newTaskRegistry(context.Background(), 4, nil),
 	}
@@ -1355,7 +1355,7 @@ func TestDispatchParallelCombinesResults(t *testing.T) {
 			tracker:  bud,
 			channels: map[string]channel.Channel{},
 		},
-		gate: shipgate.New(shipgate.ModeOff), emb: replEmbedder{},
+		gate: shipgate.New(shipgate.ModeOff), emb: stubEmbedder{},
 		managers: map[string]*managed{},
 		reg:      newTaskRegistry(context.Background(), 4, nil),
 	}
@@ -1420,7 +1420,7 @@ func TestDispatchParallelPerTaskFailures(t *testing.T) {
 			tracker:  bud,
 			channels: map[string]channel.Channel{},
 		},
-		gate: shipgate.New(shipgate.ModeOff), emb: replEmbedder{},
+		gate: shipgate.New(shipgate.ModeOff), emb: stubEmbedder{},
 		managers: map[string]*managed{},
 		reg:      newTaskRegistry(context.Background(), 4, nil),
 	}

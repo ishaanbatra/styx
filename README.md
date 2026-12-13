@@ -105,12 +105,10 @@ fallback.
 
 | Verb | What it does |
 |---|---|
-| `styx` | Launch the configured Claude Code or Codex conductor with the styx MCP toolbelt — from any directory, git repo or not (`repl` opens the classic v0.2 REPL) |
+| `styx` | Launch the configured Claude Code or Codex conductor with the styx MCP toolbelt — from any directory, git repo or not |
 | `styx <repo...>` | Launch the conductor bound to one or more named repos (first is focus) |
 | `styx launch [repo...]` | Same as the two rows above, explicit verb form |
 | `styx resume [sessionID]` | Relaunch the configured conductor and rewire the styx toolbelt/guidance: Claude uses `--continue` / `--resume <id>`; Codex uses `resume --last` / `resume <id>` |
-| `styx repl [repo...]` | Open the classic v0.2 REPL, kept until the conductor reaches parity |
-| `styx "<anything>"` | Run one brain-routed turn, then exit |
 
 `styx`/`styx launch` starts `[conductor] host` (default `claude`, overridable
 for one launch with `--host`). Claude Code receives a styx-owned MCP config and
@@ -122,10 +120,6 @@ noted in guidance so the brain also passes them as the `dispatch` tool's
 `extra_roots`. Claude Code enforces non-`off` `route_gate` modes with hooks;
 Codex currently degrades to guidance-only routing and narrates that limitation.
 
-Within a multi-repo classic-REPL session, `/repos` lists all bound repos
-(focus-marked), `/focus <name>` switches to a different bound repo (binding it
-lazily if not yet open), and naming a repo mid-conversation binds it without
-restarting the session.
 
 ### Deep research + planning
 
@@ -236,7 +230,6 @@ support per-server timeout settings should raise the styx server timeout.
 - `~/.config/styx/projects.toml` — registered projects (auto-managed)
 - `~/.config/styx/state/usage.db` — append-only sqlite usage log
 - `~/.config/styx/state/memory/<id>.db` — per-project memory, keyed by stable project id
-- `~/.config/styx/state/audit/<id>/` — REPL audit logs, keyed by stable project id
 - `~/.config/styx/state/threads/<id>.json` — agent thread state, keyed by stable project id
 - `~/.config/styx/state/intel/<id>/index.json` — per-project codebase intel, keyed by stable project id
 - `<project>/.claude/context.md` — rendered intel (Claude Code auto-loads this)

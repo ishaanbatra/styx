@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/ishaanbatra/styx/internal/budget"
@@ -345,8 +344,6 @@ func dispatch(verb string, args []string) error {
 		return cmdShip(context.Background(), a, args)
 	case "grunt", "think", "explain", "summarize", "critique":
 		return cmdOneShot(a, verb, args)
-	case "repl": // classic v0.2 REPL, kept until the conductor reaches parity
-		return cmdREPL(a, args...)
 	case "launch":
 		return cmdLaunch(a, args...)
 	case "resume":
@@ -357,14 +354,13 @@ func dispatch(verb string, args []string) error {
 		return cmdResume(a, sessionID)
 	}
 	// `styx <repo...>`: if every positional names a resolvable project, launch
-	// the conductor bound to them (first = focus). Otherwise it's a one-shot
-	// utterance.
+	// the conductor bound to them (first = focus). Anything else is an error:
+	// free-form requests belong inside the conductor session.
 	tokens := append([]string{verb}, args...)
 	if repos, ok := allReposResolve(tokens); ok {
 		return cmdLaunch(a, repos...)
 	}
-	utterance := strings.TrimSpace(strings.Join(tokens, " "))
-	return cmdBrainTurn(a, utterance)
+	return fmt.Errorf("unknown verb or project %q (run `styx help`; start the conductor with bare `styx`)", verb)
 }
 
 // runLaunchUpdateChecks is deliberately best-effort: cached notice failures

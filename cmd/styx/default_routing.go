@@ -184,15 +184,13 @@ fallback = ["claude:sonnet", "ollama:qwen2.5-coder:7b"]
 [models]
 refresh_interval_hours = 24
 
-# ── REPL brain ──
+# ── Local models (stall watcher, thread distillation, memory embeddings) ──
 [brain]
 model                 = "qwen2.5-coder:7b"
 embed_model           = "nomic-embed-text"
-confidence_threshold  = 0.5
 context_threshold_pct = 70
-fable_weekly_cap      = 80   # caps fable messages before the tier degrades to opus
 
-# Tier -> claude CLI model alias. The brain emits tiers; the REPL maps them here.
+# Tier -> claude CLI model alias. The conductor names tiers; dispatch maps them here.
 # NOTE: the "fable" tier mapped to opus during the 2026-06-12 suspension; Fable 5
 # is callable again since mid-2026 and now maps to "fable" (safety classifiers may
 # transparently serve opus for flagged requests).

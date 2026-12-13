@@ -204,29 +204,19 @@ func TestDispatchResumeNoSessionID(t *testing.T) {
 	}
 }
 
-// TestDispatchReplVerbRoutesToClassicREPL proves `styx repl <repo>` still
-// reaches cmdREPL, not cmdLaunch: it must NOT invoke the claude host binary.
-// Stdin is redirected to an already-closed pipe so the REPL's first
-// ReadString hits EOF immediately and the session exits cleanly instead of
-// blocking on real terminal input.
-func TestDispatchReplVerbRoutesToClassicREPL(t *testing.T) {
-	name := setupDispatchEnv(t)
+// TestDispatchUnknownVerbErrors proves a token that is neither a verb nor a
+// registered project is rejected with a pointer to help, and never launches
+// the conductor host or falls through to a model call.
+func TestDispatchUnknownVerbErrors(t *testing.T) {
+	setupDispatchEnv(t)
 	argsFile := fakeClaudeOnPath(t)
 
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
+	err := dispatch("fix", []string{"the", "flaky", "test"})
+	if err == nil || !strings.Contains(err.Error(), "unknown verb or project") {
+		t.Fatalf("want unknown-verb error, got %v", err)
 	}
-	w.Close()
-	oldStdin := os.Stdin
-	os.Stdin = r
-	defer func() { os.Stdin = oldStdin }()
-
-	if err := dispatch("repl", []string{name}); err != nil {
-		t.Fatalf("dispatch(repl): %v", err)
-	}
-	if _, err := os.Stat(argsFile); err == nil {
-		t.Fatalf("repl verb must not invoke the claude host binary")
+	if _, serr := os.Stat(argsFile); serr == nil {
+		t.Fatalf("unknown verb must not invoke the claude host binary")
 	}
 }
 

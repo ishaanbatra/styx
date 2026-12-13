@@ -76,13 +76,14 @@ type ChannelCap struct {
 	TimeoutMinutes  int     `toml:"timeout_minutes"`
 }
 
-// BrainConfig configures the REPL's local routing brain.
+// BrainConfig configures the local ollama models styx leans on. The section
+// keeps its historical `[brain]` name so existing routing.toml files load
+// unchanged; keys from the retired REPL brain (confidence_threshold,
+// fable_weekly_cap) are ignored.
 type BrainConfig struct {
-	Model               string  `toml:"model"`                 // ollama model for routing decisions
+	Model               string  `toml:"model"`                 // ollama chat model (stall watcher, thread distillation)
 	EmbedModel          string  `toml:"embed_model"`           // ollama model for memory embeddings
-	ConfidenceThreshold float64 `toml:"confidence_threshold"`  // below this, escalate routing to claude haiku
 	ContextThresholdPct float64 `toml:"context_threshold_pct"` // distill-and-restart threads above this
-	FableWeeklyCap      int     `toml:"fable_weekly_cap"`      // weekly fable messages before degrading to opus
 }
 
 // Conductor configures the frontier-brain launcher + MCP toolbelt.
@@ -138,14 +139,8 @@ func applyBrainDefaults(r *Routing) {
 	if r.Brain.EmbedModel == "" {
 		r.Brain.EmbedModel = "nomic-embed-text"
 	}
-	if r.Brain.ConfidenceThreshold == 0 {
-		r.Brain.ConfidenceThreshold = 0.5
-	}
 	if r.Brain.ContextThresholdPct == 0 {
 		r.Brain.ContextThresholdPct = 70
-	}
-	if r.Brain.FableWeeklyCap == 0 {
-		r.Brain.FableWeeklyCap = 80
 	}
 	if r.Tiers == nil {
 		r.Tiers = map[string]string{}

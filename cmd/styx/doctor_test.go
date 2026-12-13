@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ishaanbatra/styx/internal/brain"
 	"github.com/ishaanbatra/styx/internal/config"
 )
 
@@ -47,8 +46,8 @@ func TestMLXDoctorStatus(t *testing.T) {
 }
 
 func TestMissingFlags(t *testing.T) {
-	card := brain.Card{
-		CLI:           "claude",
+	card := cliCard{
+		Bin:           "claude",
 		ExpectedFlags: []string{"--resume", "--output-format", "--model"},
 	}
 	tests := []struct {
@@ -90,8 +89,8 @@ func TestMissingFlags(t *testing.T) {
 // into the searched surface — while still catching genuine drift if the flag is
 // gone from both.
 func TestMissingFlags_Subcommand(t *testing.T) {
-	card := brain.Card{
-		CLI:           "codex",
+	card := cliCard{
+		Bin:           "codex",
 		ExpectedFlags: []string{"exec", "--model", "--json"},
 	}
 	topHelp := "Usage: codex [options]\n  exec   Run headless\n  --model <m>\n"

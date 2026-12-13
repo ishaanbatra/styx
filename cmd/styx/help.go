@@ -7,7 +7,6 @@ const helpText = `styx — multi-model dev orchestration
 USAGE
   styx [--quiet|--verbose] [--host claude|codex] <verb> [args]
   styx [--quiet|--verbose] [--host claude|codex]
-  styx [--quiet|--verbose] [--host claude|codex] "<anything>"
 
 GLOBAL FLAGS
   --quiet      Suppress progress narration (only final results print)
@@ -21,9 +20,6 @@ VERBS
   resume [sessionID]        Resume a conductor host session (most recent for
                              the cwd if no ID),
                              rewiring the styx toolbelt + guidance
-  repl [repo...]            Open the classic v0.2 REPL, kept until the
-                             conductor reaches parity
-  styx "<anything>"         One brain-routed turn, then exit
   research <query>          Gemini draft + Codex critique -> brief
   debug <bug>               ultraFerdDebug: agy sweep + independent Codex/Claude
                              review -> diagnosis report (no code edits)
@@ -75,9 +71,6 @@ VERBS
   update                    Update styx to the latest verified release
   help                      Show this menu
   version                   Print the styx version
-
-REPL
-  Slash commands: /status /budget /threads /why /audit /quit
 
 CONFIG
   ~/.config/styx/routing.toml      routes (you edit)

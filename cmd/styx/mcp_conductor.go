@@ -852,31 +852,9 @@ func conductorToolsWithHeartbeatInterval(d *conductorDeps, heartbeatInterval tim
 					if err := cmdResearch(ctx, d.a, prog, []string{in.Arg}); err != nil {
 						return nil, fmt.Errorf("pipeline research: %w", err)
 					}
-					// Mirror the REPL's research entry: index the newest brief
-					// into project memory for recall. Best-effort like
-					// indexNewestBrief itself — failures are narrated on
-					// stderr, never fail the already-completed research.
-					if proj, err := resolveGlobalTarget(""); err != nil {
-						logStatus("pipeline research: brief not indexed: %v", err)
-					} else if m, err := d.managerForProject(proj); err != nil {
-						logStatus("pipeline research: brief not indexed: %v", err)
-					} else {
-						indexNewestBrief(ctx, m.mem, d.emb, filepath.Join(proj.Path, proj.ResearchDir))
-					}
 				case "debug":
 					if err := cmdDebug(ctx, d.a, prog, []string{in.Arg}); err != nil {
 						return nil, fmt.Errorf("pipeline debug: %w", err)
-					}
-					if proj, err := resolveGlobalTarget(""); err != nil {
-						logStatus("pipeline debug: report not indexed: %v", err)
-					} else if m, err := d.managerForProject(proj); err != nil {
-						logStatus("pipeline debug: report not indexed: %v", err)
-					} else {
-						debugDir := proj.DebugDir
-						if debugDir == "" {
-							debugDir = "styx/debug"
-						}
-						indexNewestReport(ctx, m.mem, d.emb, filepath.Join(proj.Path, debugDir))
 					}
 				case "review":
 					if err := cmdReview(ctx, d.a, nil); err != nil {
