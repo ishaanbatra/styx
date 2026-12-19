@@ -23,7 +23,9 @@ func TestLoadRoutingFile(t *testing.T) {
 		Rules: []Rule{
 			{Verb: "plan", Signals: []string{"complex"}, Use: "claude:opus-4-7", Fallback: []string{"claude:sonnet-4-6"}},
 			{Verb: "plan", Use: "claude:sonnet-4-6", Fallback: []string{"codex:gpt-5", "ollama:qwen2.5-coder:14b"}},
-			{Verb: "review", Parallel: []string{"claude:sonnet-4-6", "codex:gpt-5"}, SynthesizeWith: "claude:sonnet-4-6"},
+			// basic.toml's review rule uses the retired parallel/synthesize_with
+			// keys; it must still load, with those keys ignored.
+			{Verb: "review"},
 		},
 		Models:    defaultModelsForTest(),
 		Brain:     defaultBrainForTest(),

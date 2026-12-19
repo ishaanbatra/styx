@@ -22,7 +22,6 @@ const (
 	KindDecision          Kind = "decision"
 	KindTodo              Kind = "todo"
 	KindDistillation      Kind = "distillation"
-	KindBrief             Kind = "brief"
 	KindFact              Kind = "fact"
 	KindRoutingPreference Kind = "routing-preference"
 	KindUserPreference    Kind = "user-preference" // how the user likes to work; injected into guidance

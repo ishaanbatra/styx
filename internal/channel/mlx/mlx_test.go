@@ -146,7 +146,6 @@ func TestUnsupportedModesAreClassified(t *testing.T) {
 		name string
 		req  channel.Request
 	}{
-		{name: "interactive", req: channel.Request{Interactive: true}},
 		{name: "write", req: channel.Request{Write: true}},
 	}
 	for _, tt := range tests {

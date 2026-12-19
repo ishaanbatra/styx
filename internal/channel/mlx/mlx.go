@@ -41,9 +41,6 @@ func (c *Channel) BudgetState(ctx context.Context) (channel.Budget, error) {
 
 // Send implements channel.Channel.
 func (c *Channel) Send(ctx context.Context, req channel.Request) (channel.Response, error) {
-	if req.Interactive {
-		return channel.Response{}, unsupported("interactive mode")
-	}
 	if req.Write {
 		return channel.Response{}, unsupported("write mode")
 	}

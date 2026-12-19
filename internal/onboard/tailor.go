@@ -73,11 +73,6 @@ func anySubscription(subscriptions Subscriptions) bool {
 }
 
 func tailorRule(rule *config.Rule, subscriptions Subscriptions) {
-	if len(rule.Parallel) > 0 {
-		tailorParallelRule(rule, subscriptions)
-		return
-	}
-
 	primaryChannel := targetChannel(rule.Use)
 	if primaryChannel == MLX {
 		// MLX is intentionally not a wizard subscription: the seeded local
@@ -99,19 +94,6 @@ func tailorRule(rule *config.Rule, subscriptions Subscriptions) {
 	candidates := replacementTargets(primaryChannel, existing, subscriptions)
 	rule.Use = candidates[0]
 	rule.Fallback = candidates[1:]
-}
-
-func tailorParallelRule(rule *config.Rule, subscriptions Subscriptions) {
-	filtered := filterTargets(rule.Parallel, subscriptions)
-	if len(filtered) == 0 {
-		base := targetChannel(rule.SynthesizeWith)
-		filtered = replacementTargets(base, rule.Parallel, subscriptions)
-	}
-	rule.Parallel = filtered
-	if subscriptions[targetChannel(rule.SynthesizeWith)] && containsTarget(filtered, rule.SynthesizeWith) {
-		return
-	}
-	rule.SynthesizeWith = filtered[0]
 }
 
 func replacementTargets(primary Subscription, existing []string, subscriptions Subscriptions) []string {
@@ -154,15 +136,6 @@ func filterTargets(targets []string, subscriptions Subscriptions) []string {
 func targetChannel(target string) Subscription {
 	channel, _, _ := strings.Cut(target, ":")
 	return Subscription(channel)
-}
-
-func containsTarget(targets []string, target string) bool {
-	for _, candidate := range targets {
-		if candidate == target {
-			return true
-		}
-	}
-	return false
 }
 
 func renderRules(content string, rules []config.Rule) (string, error) {
@@ -208,23 +181,15 @@ func rewriteRuleBlock(block []string, rule config.Rule) []string {
 		insertAt = len(kept)
 	}
 
-	var replacement []string
-	if len(rule.Parallel) > 0 {
-		replacement = []string{
-			"parallel = " + quoteList(rule.Parallel),
-			"synthesize_with = " + strconv.Quote(rule.SynthesizeWith),
-		}
-	} else {
-		replacement = append(replacement, "use  = "+strconv.Quote(rule.Use))
-		if len(rule.Fallback) > 0 {
-			replacement = append(replacement, "fallback = "+quoteList(rule.Fallback))
-		}
+	replacement := []string{"use  = " + strconv.Quote(rule.Use)}
+	if len(rule.Fallback) > 0 {
+		replacement = append(replacement, "fallback = "+quoteList(rule.Fallback))
 	}
 	return append(kept[:insertAt], append(replacement, kept[insertAt:]...)...)
 }
 
 func isRoutingLine(line string) bool {
-	for _, key := range []string{"use", "fallback", "parallel", "synthesize_with"} {
+	for _, key := range []string{"use", "fallback"} {
 		if strings.HasPrefix(line, key+" ") || strings.HasPrefix(line, key+"=") {
 			return true
 		}

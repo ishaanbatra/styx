@@ -15,7 +15,7 @@ func TestTierOf(t *testing.T) {
 		{"claude opus versioned", "claude", "opus-4-7", TierOpus},
 		{"claude sonnet", "claude", "sonnet", TierSonnet},
 		{"claude haiku", "claude", "haiku", TierHaiku},
-		{"claude interactive falls to sonnet", "claude", "interactive", TierSonnet},
+		{"claude unknown model falls to sonnet", "claude", "mystery", TierSonnet},
 		{"codex is capable", "codex", "gpt-5", TierSonnet},
 		{"codex bare", "codex", "", TierSonnet},
 		{"agy is capable", "agy", "default", TierSonnet},
@@ -37,13 +37,11 @@ func TestFloor(t *testing.T) {
 		want Tier
 	}{
 		{"no signals -> no floor", nil, TierLocal},
-		{"trivial imposes no floor", []string{SigTrivial}, TierLocal},
+		{"clerical imposes no floor", []string{SigClerical}, TierLocal},
 		{"lang only -> no floor", []string{"lang:go"}, TierLocal},
 		{"complex -> sonnet floor", []string{SigComplex}, TierSonnet},
-		{"deep -> sonnet floor", []string{SigDeep}, TierSonnet},
-		{"debug -> sonnet floor", []string{SigDebug}, TierSonnet},
 		{"complex + lang -> sonnet", []string{SigComplex, "lang:go"}, TierSonnet},
-		{"complex + deep -> highest (sonnet)", []string{SigComplex, SigDeep}, TierSonnet},
+		{"complex + clerical -> highest (sonnet)", []string{SigComplex, SigClerical}, TierSonnet},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

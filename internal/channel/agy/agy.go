@@ -8,7 +8,6 @@ package agy
 
 import (
 	"context"
-	"errors"
 	"os"
 	"os/exec"
 	"strings"
@@ -38,9 +37,6 @@ func (c *Channel) BudgetState(ctx context.Context) (channel.Budget, error) {
 // Always passes --dangerously-skip-permissions because styx invocations are
 // always headless (the user opted into autonomous behavior by running styx).
 func (c *Channel) Send(ctx context.Context, req channel.Request) (channel.Response, error) {
-	if req.Interactive {
-		return channel.Response{}, errors.New("agy channel does not support interactive mode (use claude for interactive)")
-	}
 	args := []string{
 		"-p", req.Prompt,
 		"--dangerously-skip-permissions",

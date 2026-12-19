@@ -61,8 +61,8 @@ func TestCurrent_AutoRegistersOnFirstUse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.DebugDir != "styx/debug" {
-		t.Errorf("DebugDir = %q, want styx/debug", p.DebugDir)
+	if p.Language != "go" {
+		t.Errorf("Language = %q, want go", p.Language)
 	}
 	// After CurrentFrom, projects.toml should exist with the new entry.
 	registry := filepath.Join(cfgDir, "styx", "projects.toml")

@@ -133,13 +133,10 @@ func autoRegister(root string, existing []Project) Project {
 		suffix++
 	}
 	return Project{
-		ID:          config.ProjectID(root),
-		Name:        name,
-		Path:        root,
-		Language:    SniffLanguage(root),
-		ResearchDir: "styx/research",
-		DebugDir:    "styx/debug",
-		PlansDir:    "styx/plans",
+		ID:       config.ProjectID(root),
+		Name:     name,
+		Path:     root,
+		Language: SniffLanguage(root),
 	}
 }
 

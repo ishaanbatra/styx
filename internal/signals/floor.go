@@ -44,7 +44,7 @@ func TierOf(channel, model string) Tier {
 			return TierOpus
 		case strings.Contains(m, "haiku"):
 			return TierHaiku
-		default: // "sonnet", "interactive", or unspecified claude
+		default: // "sonnet" or unspecified claude
 			return TierSonnet
 		}
 	default: // codex, agy, gemini, or any other cloud channel
@@ -57,8 +57,6 @@ func TierOf(channel, model string) Tier {
 // beside the signal definitions so the map cannot drift from what Extract emits.
 var signalFloor = map[string]Tier{
 	SigComplex: TierSonnet,
-	SigDeep:    TierSonnet,
-	SigDebug:   TierSonnet,
 }
 
 // Floor returns the highest minimum tier required by any of the given signals,

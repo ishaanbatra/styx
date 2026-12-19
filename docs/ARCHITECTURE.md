@@ -4,7 +4,7 @@ owns:
   - "internal/**"
   - "testdata/**"
   - "e2e/**"
-last_verified: 2026-12-13 # unused-feature cleanup: conductor + ship surface
+last_verified: 2026-12-18 # unused-feature cleanup: conductor + ship surface
 ---
 
 # Styx Architecture
@@ -166,8 +166,7 @@ One file per verb (`launch.go`, `ship.go`, `mcp.go`, `budget.go`, `prefs.go`,
   `exec.LookPath` and Ollama via its local `/api/tags` endpoint, preselects a
   `huh` subscription multi-select, and atomically writes a comment-preserving,
   hand-editable tailored routing file. Its pure `TailorRouting` filters or
-  promotes targets around unavailable channels (including parallel review
-  synthesis); seeded MLX primaries stay optimistic because missing binaries
+  promotes targets around unavailable channels; seeded MLX primaries stay optimistic because missing binaries
   fall through at runtime, while their fallback lists are limited to selected
   subscriptions (or replenished from those subscriptions if filtering would
   leave none). Installer confirms are default-off and use bounded
@@ -234,8 +233,7 @@ One file per verb (`launch.go`, `ship.go`, `mcp.go`, `budget.go`, `prefs.go`,
 
 `channel.Channel` is the provider abstraction: `Name()`, `Send(ctx, Request)`,
 `BudgetState(ctx)`. `Request` carries model, optional pass-through reasoning
-effort, system, prompt, attachments, `Interactive` (hand the TTY to the
-child; no current caller sets it), `WorkingDir`, `Write` (let the channel
+effort, system, prompt, attachments, `WorkingDir`, `Write` (let the channel
 edit files / run commands autonomously), and `ExtraRoots []string` (additional repo
 roots for cross-repo work: claude, codex, and agy each emit `--add-dir <root>`
 per non-empty entry; the process cwd stays `WorkingDir` — ExtraRoots is purely
@@ -284,21 +282,19 @@ counts in `Response` are `len/4` estimates.
   streamed while also being captured for classified failures, so first-use
   Hugging Face download progress is visible during the active progress stage.
   Its stdout parser defensively removes `==========` framing and trailing
-  prompt/generation/peak-memory statistics. Interactive and write-capable
-  requests are unsupported `other` classified errors; budget state is the
+  prompt/generation/peak-memory statistics. Write-capable requests are
+  unsupported `other` classified errors; budget state is the
   zero-value unlimited posture used by local channels.
 - The local-channel lifecycles are intentionally different: Ollama keeps a
   resident daemon and retains models according to `[ollama].keep_alive`; MLX
   loads the model in a subprocess, generates once, and exits, releasing its
   process and Metal allocations instead of holding idle residency.
 - `decorator.go` defines three decorators. `WithProgress` narrates each Send as
-  a progress stage and is skipped for interactive sends (a spinner would fight
-  the child for the TTY). `WithMemoryGuard` checks the injected
-  `func() memguard.Level` for every non-interactive Send: Critical returns a
+  a progress stage. `WithMemoryGuard` checks the injected
+  `func() memguard.Level` for every Send: Critical returns a
   `mem-pressure` `ClassifiedError` without calling the adapter, while Warn and
-  Normal pass through; interactive handoffs always pass through.
-  `WithTimeout` gives non-interactive sends a deadline while leaving
-  interactive handoffs unbounded. `defaultChannels` applies the memory guard
+  Normal pass through. `WithTimeout` gives every Send a deadline.
+  `defaultChannels` applies the memory guard
   to every registered channel when `[memory] guard = true` (the default),
   between the outer progress decorator and any channel timeout. MLX uses a
   15-minute `WithTimeout`, matching Ollama's local-generation timeout default.
@@ -332,9 +328,10 @@ goes to is the conductor's decision, steered by `guidance.md`, and never
 passes through the router.
 
 Rules match on `verb` + required `signals`; **first match wins**. A rule is
-either `use = "channel:model"` with an ordered `fallback` chain, or a parallel
-rule (`parallel` + `synthesize_with`; the router still supports it, no seeded
-rule uses it). No match defaults to `ollama:qwen2.5-coder:7b`. Rules may also
+`use = "channel:model"` with an ordered `fallback` chain. The older
+`parallel` + `synthesize_with` form (the removed `review` verb) is no longer
+supported: those keys are ignored on load and such a rule never matches. No
+match defaults to `ollama:qwen2.5-coder:14b`. Rules may also
 carry an optional pass-through `effort` string; styx stores it without
 validating provider-specific values and the router copies it onto
 `Decision.Effort`. Bare channel tokens such as `codex` are valid and mean "let
@@ -378,18 +375,13 @@ and preserves visibly customized values:
   after a file was written (described with their settings below).
 
 `signals.Extract` is a pure tagger: `lang:<x>` from the project record,
-`trivial` (≤50 chars), `complex` (architecture/refactor/migrate/redesign/
-rewrite keywords), and `debug` for debug-verb inputs containing panic/crash/
-stack/failing-test vocabulary. Its remaining caller is `prDraftSignals`.
+`clerical` for the `pr.title`/`pr.body` verbs, and `complex`
+(architecture/refactor/migrate/redesign/rewrite keywords). Its only caller is
+`prDraftSignals`.
 
 Budget/reliability degradation: if the chosen channel's `UsedPct` (max of
 5h/weekly message percentages) ≥ its `cap_pct`, or its failure circuit is open,
 the router walks the fallback chain and marks the Decision `Degraded`.
-Parallel rules apply the same check to each target. An unavailable slot takes
-the first available rule fallback whose channel is not already used by another
-slot; substitutions mark the Decision `Degraded` and name the slot and cause in
-`Reason`. If no non-colliding fallback is available, the configured target is
-kept, but the degraded reason makes that condition visible.
 Per-channel caps also carry optional `timeout_minutes` for non-interactive
 subprocess sends; unset claude/codex/agy timeouts default to 10 minutes in app
 wiring. `Brain` names the local ollama model used for the stall watcher,
@@ -439,11 +431,11 @@ only when no `[watch]` section exists yet, leaving any existing section
 (hand-curated channel/model → tier map, biased toward inclusion — an unknown
 cloud channel is treated as sonnet-class so it's never wrongly excluded), and
 `Floor(sigs []string)`, which looks up each signal in a `signalFloor` map kept
-beside the signal definitions (currently `complex`, `deep`, and `debug` → `TierSonnet`)
+beside the signal definitions (currently `complex` → `TierSonnet`)
 and returns the highest tier any signal requires (`TierLocal` = no floor).
 `Router.Route` computes `floor := signals.Floor(req.Signals)` and restricts
 fallback-chain degradation to floor-clearing candidates only — a request with
-a `complex`/`deep` signal will never degrade down to an ollama/local target,
+a `complex` signal will never degrade down to an ollama/local target,
 even under budget pressure. `Decision` carries three additive v2 fields:
 `Floor` (the tier keyword string), `TierPlan{Acceptable, Chosen, EscalateTo}`
 (the floor-clearing candidates, the one actually chosen within budget, and the
@@ -715,8 +707,9 @@ reads, or writes it any more; it is left in place rather than dropped.
 
 `project.CurrentFrom(dir)` walks up to the git root and auto-registers unknown
 repos into `~/.config/styx/projects.toml` (stable `id`, slugged name, sniffed
-language; the `research_dir`/`debug_dir`/`plans_dir` fields it still writes
-are read by nothing since the pipelines that used them were removed).
+language). Older files may carry `research_dir`/`debug_dir`/`plans_dir`/
+`default_verbs` keys from removed pipelines; they are ignored on load and
+dropped the next time the registry is saved.
 `config.Project.ID` is
 a stable 12-hex-character hash of the absolute project path, produced by
 `config.ProjectID(path)`. `LoadProjects` backfills missing IDs for legacy
@@ -790,8 +783,8 @@ Long-term memory is stored in SQLite databases under
 `~/.config/styx/state/memory/`: `<id>.db` for per-project memory and
 `global.db` for shared cross-project memory. Each store has a `memory` table of
 typed items (`decision`, `todo`, `distillation`, `fact`,
-`routing-preference`, `user-preference`, or `retrospective`; `brief` remains
-a valid kind for rows written by the removed research pipeline) with source
+`routing-preference`, `user-preference`, or `retrospective`; older stores may
+hold `brief` rows written by the removed research pipeline) with source
 metadata, provenance columns (`project`, `scope`, `confidence`, `last_used_at`),
 creation time, and a float32 embedding packed as a little-endian blob.
 `routing-preference` and `user-preference` items are what the conductor

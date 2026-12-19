@@ -2,7 +2,6 @@ package signals
 
 import (
 	"sort"
-	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -19,53 +18,25 @@ func TestExtract(t *testing.T) {
 		want []string
 	}{
 		{
-			name: "grunt-trivial",
-			verb: "grunt",
-			args: []string{"format this json"},
+			name: "pr-title-clerical",
+			verb: "pr.title",
+			args: []string{"fix a typo in the readme"},
 			proj: config.Project{Language: "python"},
-			want: []string{"lang:python", "trivial"},
+			want: []string{"clerical", "lang:python"},
 		},
 		{
-			name: "grunt-not-trivial",
-			verb: "grunt",
-			args: []string{strings.Repeat("a", 200)},
-			proj: config.Project{Language: "go"},
-			want: []string{"lang:go"},
-		},
-		{
-			name: "plan-complex-keyword",
-			verb: "plan",
-			args: []string{"refactor the auth middleware"},
-			proj: config.Project{Language: "python"},
-			want: []string{"complex", "lang:python"},
-		},
-		{
-			name: "build-interactive",
-			verb: "build",
+			name: "unknown-verb-language-only",
+			verb: "other",
 			args: nil,
 			proj: config.Project{Language: "typescript"},
-			want: []string{"interactive", "lang:typescript"},
+			want: []string{"lang:typescript"},
 		},
 		{
-			name: "think-deep",
-			verb: "think",
-			args: []string{"deep: should we adopt event sourcing"},
-			proj: config.Project{Language: "go"},
-			want: []string{"deep", "lang:go"},
-		},
-		{
-			name: "debug-panic",
-			verb: "debug",
-			args: []string{"panic with a nil pointer in the failing test"},
-			proj: config.Project{Language: "go"},
-			want: []string{"debug", "lang:go"},
-		},
-		{
-			name: "debug-benign",
-			verb: "debug",
-			args: []string{"unexpected behavior in the cache"},
-			proj: config.Project{Language: "go"},
-			want: []string{"lang:go"},
+			name: "complex-keyword-any-verb",
+			verb: "other",
+			args: []string{"Refactor the auth middleware"},
+			proj: config.Project{},
+			want: []string{"complex"},
 		},
 		{
 			name: "complex-pr-drafting-raises-floor",

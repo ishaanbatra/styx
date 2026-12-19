@@ -176,15 +176,15 @@ func applyConductorDefaults(r *Routing) {
 
 // Rule is a single routing rule. First match wins.
 //
-// Either Use (single channel) OR Parallel+SynthesizeWith (multi-channel review pattern) must be set.
+// Older routing.toml files may still hold rules for removed verbs, including
+// the parallel = [...] / synthesize_with form the review verb used. Those keys
+// are ignored on load and such rules never match a request.
 type Rule struct {
-	Verb           string   `toml:"verb"`
-	Signals        []string `toml:"signals"`
-	Use            string   `toml:"use"`             // "channel:model" for single-channel rules
-	Parallel       []string `toml:"parallel"`        // for parallel review-style verbs
-	SynthesizeWith string   `toml:"synthesize_with"` // channel that merges parallel outputs
-	Fallback       []string `toml:"fallback"`        // ordered fallback chain
-	Effort         string   `toml:"effort"`          // optional reasoning-effort, pass-through to the CLI
+	Verb     string   `toml:"verb"`
+	Signals  []string `toml:"signals"`
+	Use      string   `toml:"use"`      // "channel:model"
+	Fallback []string `toml:"fallback"` // ordered fallback chain
+	Effort   string   `toml:"effort"`   // optional reasoning-effort, pass-through to the CLI
 }
 
 // LoadRouting loads routing.toml from the default config path.

@@ -62,13 +62,8 @@ type Decision struct {
 	RuleIdx  int    // -1 if no rule matched (default)
 	Reason   string // human-readable trace
 
-	// Parallel-rule fields (review verb)
-	Parallel        bool
-	ParallelTargets []ChannelModel
-	SynthesizeWith  ChannelModel
-
 	// Degraded is true when budget or reliability checks caused fallback
-	// selection or left an unavailable parallel target in place.
+	// selection.
 	Degraded bool
 
 	// Capability-floor fields (v2). Floor is the minimum tier the request's
@@ -95,78 +90,6 @@ func (r *Router) Route(ctx context.Context, req Request) (Decision, error) {
 			Channel: "ollama", Model: "qwen2.5-coder:14b",
 			RuleIdx: -1,
 			Reason:  fmt.Sprintf("no rule matched verb=%q; defaulting to ollama:qwen2.5-coder:14b", req.Verb),
-		}, nil
-	}
-
-	if len(rule.Parallel) > 0 {
-		targets := make([]ChannelModel, 0, len(rule.Parallel))
-		for _, p := range rule.Parallel {
-			cm, err := parseChannelModel(p)
-			if err != nil {
-				return Decision{}, err
-			}
-			targets = append(targets, cm)
-		}
-		fallback := make([]ChannelModel, 0, len(rule.Fallback))
-		for _, f := range rule.Fallback {
-			cm, err := parseChannelModel(f)
-			if err != nil {
-				return Decision{}, err
-			}
-			fallback = append(fallback, cm)
-		}
-		synth, err := parseChannelModel(rule.SynthesizeWith)
-		if err != nil {
-			return Decision{}, err
-		}
-
-		// Preserve independent reviewers: an unavailable slot may use a rule
-		// fallback only when that fallback's channel is not assigned to another
-		// slot. Availability is channel-scoped, so model variants do not evade a
-		// cap or open breaker.
-		usedChannels := make(map[string]int, len(targets))
-		for _, target := range targets {
-			usedChannels[target.Channel]++
-		}
-		degraded := false
-		var notes []string
-		for i, target := range targets {
-			cause := r.unavailableCause(ctx, target.Channel)
-			if cause == "" {
-				continue
-			}
-			degraded = true
-			usedChannels[target.Channel]--
-
-			substituted := false
-			for _, candidate := range fallback {
-				if usedChannels[candidate.Channel] > 0 || r.unavailable(ctx, candidate.Channel) {
-					continue
-				}
-				targets[i] = candidate
-				usedChannels[candidate.Channel]++
-				notes = append(notes, fmt.Sprintf("slot %d %s unavailable (%s); substituted %s",
-					i+1, cmStr(target), cause, cmStr(candidate)))
-				substituted = true
-				break
-			}
-			if !substituted {
-				usedChannels[target.Channel]++
-				notes = append(notes, fmt.Sprintf("slot %d %s unavailable (%s); no available non-colliding fallback, kept target",
-					i+1, cmStr(target), cause))
-			}
-		}
-
-		reason := fmt.Sprintf("matched rule #%d (parallel)", idx)
-		if len(notes) > 0 {
-			reason += "; " + strings.Join(notes, "; ")
-		}
-		return Decision{
-			Channel: targets[0].Channel, Model: targets[0].Model,
-			Effort:  rule.Effort,
-			RuleIdx: idx, Parallel: true,
-			ParallelTargets: targets, SynthesizeWith: synth,
-			Reason: reason, Degraded: degraded,
 		}, nil
 	}
 
@@ -373,7 +296,6 @@ func (r *Router) capFor(channel string) float64 {
 }
 
 // parseChannelModel splits "channel:model" into a typed pair.
-// Special "channel:interactive" sentinel is parsed too.
 func parseChannelModel(s string) (ChannelModel, error) {
 	idx := strings.Index(s, ":")
 	if idx < 0 {
