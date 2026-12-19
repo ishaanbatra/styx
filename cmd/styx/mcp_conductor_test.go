@@ -20,8 +20,6 @@ import (
 	"github.com/ishaanbatra/styx/internal/mcpserver"
 	"github.com/ishaanbatra/styx/internal/memory"
 	"github.com/ishaanbatra/styx/internal/paths"
-	"github.com/ishaanbatra/styx/internal/progress"
-	"github.com/ishaanbatra/styx/internal/router"
 	"github.com/ishaanbatra/styx/internal/shipgate"
 )
 
@@ -203,7 +201,7 @@ func TestDispatchHappyPath(t *testing.T) {
 			channels: map[string]channel.Channel{},
 		},
 		gate:     shipgate.New(shipgate.ModeOff),
-		emb:      replEmbedder{},
+		emb:      stubEmbedder{},
 		managers: map[string]*managed{},
 		reg:      newTaskRegistry(context.Background(), 4, nil),
 	}
@@ -264,7 +262,7 @@ func TestDispatchOllamaOneShotRecordsUsage(t *testing.T) {
 			channels: map[string]channel.Channel{"ollama": &recordingChannel{}},
 		},
 		gate:     shipgate.New(shipgate.ModeOff),
-		emb:      replEmbedder{},
+		emb:      stubEmbedder{},
 		managers: map[string]*managed{},
 	}
 
@@ -283,15 +281,18 @@ func TestDispatchOllamaOneShotRecordsUsage(t *testing.T) {
 	}
 }
 
-func TestPipelineRunGatesAuto(t *testing.T) {
+// TestPipelineRunRejectsRetiredPipelines proves the pipelines styx used to
+// have fail with a pointer to dispatch instead of being silently ship-gated
+// or half-run.
+func TestPipelineRunRejectsRetiredPipelines(t *testing.T) {
 	d := &conductorDeps{gate: shipgate.New(shipgate.ModeHandshake)}
-	res, err := callTool(t, d, "pipeline_run", map[string]any{"pipeline": "auto", "arg": "build the thing"})
-	if err != nil {
-		t.Fatalf("gated call must return result, not error: %v", err)
-	}
-	tok, _ := res["token"].(string)
-	if res["allowed"] == true || tok == "" {
-		t.Fatalf("auto must be ship-gated, got %v", res)
+	for _, name := range []string{"research", "review", "intel", "auto", "debug"} {
+		t.Run(name, func(t *testing.T) {
+			_, err := callTool(t, d, "pipeline_run", map[string]any{"pipeline": name, "arg": "x"})
+			if err == nil || !strings.Contains(err.Error(), "ship is the only pipeline") {
+				t.Fatalf("retired pipeline %q must error toward dispatch, got %v", name, err)
+			}
+		})
 	}
 }
 
@@ -407,49 +408,23 @@ func TestPipelineRunRejectsUnknown(t *testing.T) {
 	}
 }
 
-type slowReviewChannel struct {
-	delay time.Duration
-}
-
-func (c *slowReviewChannel) Name() string { return "slow-review" }
-func (c *slowReviewChannel) BudgetState(context.Context) (channel.Budget, error) {
-	return channel.Budget{}, nil
-}
-func (c *slowReviewChannel) Send(ctx context.Context, _ channel.Request) (channel.Response, error) {
-	select {
-	case <-ctx.Done():
-		return channel.Response{}, ctx.Err()
-	case <-time.After(c.delay):
-		return channel.Response{Text: "BLOCKING:\nNone\nIMPORTANT:\nNone\nNIT:\nNone"}, nil
-	}
-}
-
 func TestPipelineRunHeartbeatProgress(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("HOME", t.TempDir())
-	repo := initShipTestRepo(t, false)
+	repo := initShipTestRepo(t, true)
 	shipTestFeatureCommit(t, repo)
 	withShipTestTarget(t, repo)
 
-	tracker, err := budget.New(filepath.Join(t.TempDir(), "usage.db"))
-	if err != nil {
+	// A slow fake gh keeps ship running long enough to observe heartbeats.
+	binDir := t.TempDir()
+	gh := []byte("#!/bin/sh\nif [ \"$1\" = pr ] && [ \"$2\" = create ]; then\n  sleep 0.2\n  echo https://example.test/pr/17\nfi\n")
+	if err := os.WriteFile(filepath.Join(binDir, "gh"), gh, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = tracker.Close() })
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	heartbeatInterval := 5 * time.Millisecond
-	d := &conductorDeps{
-		a: &app{
-			router: router.FromConfig(config.Routing{Rules: []config.Rule{{
-				Verb: "review",
-				Use:  "ollama:test",
-			}}}, tracker),
-			tracker:  tracker,
-			channels: map[string]channel.Channel{"ollama": &slowReviewChannel{delay: 40 * time.Millisecond}},
-			progress: progress.Quiet(),
-		},
-		gate: shipgate.New(shipgate.ModeOff),
-	}
+	d := &conductorDeps{a: &app{}, gate: shipgate.New(shipgate.ModeOff)}
 	srv := mcpserver.New("styx", "test", conductorToolsWithHeartbeatInterval(d, heartbeatInterval))
 	serverInR, serverInW := io.Pipe()
 	serverOutR, serverOutW := io.Pipe()
@@ -471,7 +446,7 @@ func TestPipelineRunHeartbeatProgress(t *testing.T) {
 		scanDone <- scanner.Err()
 	}()
 
-	request := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"pipeline_run","arguments":{"pipeline":"review"},"_meta":{"progressToken":"heartbeat-test"}}}`)
+	request := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"pipeline_run","arguments":{"pipeline":"ship","arg":"publish feature"},"_meta":{"progressToken":"heartbeat-test"}}}`)
 	if _, err := serverInW.Write(append(request, '\n')); err != nil {
 		t.Fatal(err)
 	}
@@ -498,8 +473,8 @@ func TestPipelineRunHeartbeatProgress(t *testing.T) {
 				t.Fatalf("decode MCP output %q: %v", line, err)
 			}
 			if message.Method == "notifications/progress" {
-				if !strings.Contains(message.Params.Message, "review: still running") {
-					t.Errorf("progress message = %q, want review heartbeat", message.Params.Message)
+				if !strings.Contains(message.Params.Message, "ship: still running") {
+					t.Errorf("progress message = %q, want ship heartbeat", message.Params.Message)
 				}
 				progressValues = append(progressValues, message.Params.Progress)
 			}
@@ -538,69 +513,6 @@ func TestPipelineRunHeartbeatProgress(t *testing.T) {
 	}
 	if err := <-scanDone; err != nil {
 		t.Fatal(err)
-	}
-}
-
-func TestPipelineRunDebug(t *testing.T) {
-	fx := newDebugCommandFixture(t)
-	// Pre-seed the manager cache so the post-run best-effort indexing path does
-	// not need to construct agent adapters; cmdDebug itself is still exercised.
-	d := &conductorDeps{
-		a: fx.a, gate: shipgate.New(shipgate.ModeOff),
-		managers: map[string]*managed{fx.projectID: {}},
-	}
-	res, err := callTool(t, d, "pipeline_run", map[string]any{
-		"pipeline": "debug", "arg": "panic in cache",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res["done"] != true || res["pipeline"] != "debug" {
-		t.Fatalf("pipeline_run debug result = %v", res)
-	}
-	if len(fx.sweep.snapshot()) != 1 || len(fx.codex.snapshot()) != 1 || len(fx.claude.snapshot()) != 1 {
-		t.Fatal("pipeline_run debug did not execute all three roles")
-	}
-}
-
-// TestPipelineRunIntelResolvesCwdProject proves the intel branch resolves the
-// server's cwd project (the Task 6 launcher starts `styx mcp` in the project
-// dir) the same way research/review/auto resolve theirs internally, instead of
-// failing at target.Resolve with an empty alias. Full intel execution is
-// impractical to fake here, so the test asserts the call gets PAST project
-// resolution and INTO cmdIntel by hitting its controlled "agy channel not
-// registered" boundary (the app's channels map is empty).
-func TestPipelineRunIntelResolvesCwdProject(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	t.Setenv("HOME", t.TempDir())
-
-	projDir := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(projDir, ".git"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	oldWd, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chdir(projDir); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chdir(oldWd) })
-
-	d := &conductorDeps{
-		a:        &app{channels: map[string]channel.Channel{}},
-		gate:     shipgate.New(shipgate.ModeOff),
-		managers: map[string]*managed{},
-	}
-	_, err = callTool(t, d, "pipeline_run", map[string]any{"pipeline": "intel"})
-	if err == nil {
-		t.Fatal("want cmdIntel's agy-channel boundary error, got success")
-	}
-	if strings.Contains(err.Error(), "no target") || strings.Contains(err.Error(), "resolve project") {
-		t.Fatalf("intel must resolve the cwd project, failed at resolution: %v", err)
-	}
-	if !strings.Contains(err.Error(), "agy channel not registered") {
-		t.Fatalf("want cmdIntel's agy boundary, got: %v", err)
 	}
 }
 
@@ -701,7 +613,7 @@ func TestMemorySaveRoutesLearningKindsToGlobalStore(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	d := &conductorDeps{
 		gate:     shipgate.New(shipgate.ModeOff),
-		emb:      replEmbedder{},
+		emb:      stubEmbedder{},
 		managers: map[string]*managed{},
 	}
 	res, err := callTool(t, d, "memory_save", map[string]any{
@@ -787,146 +699,6 @@ func TestManagerForUnknownAliasListsRegistry(t *testing.T) {
 	}
 }
 
-func TestDispatchThreadAppendsOutcomeRow(t *testing.T) {
-	// Same scaffolding as TestDispatchHappyPath: fakeagent as `claude` on PATH.
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	t.Setenv("HOME", t.TempDir())
-	t.Setenv("FAKEAGENT_TEXT", "done")
-	fakeSrc, err := filepath.Abs("../../testdata/fakeagent")
-	if err != nil {
-		t.Fatal(err)
-	}
-	binDir := t.TempDir()
-	copyExecutable(t, fakeSrc, filepath.Join(binDir, "claude"))
-	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	projDir := t.TempDir()
-	if err := config.SaveProjects([]config.Project{{ID: "proj1", Name: "proj1", Path: projDir}}); err != nil {
-		t.Fatal(err)
-	}
-	bud, err := budget.New(filepath.Join(t.TempDir(), "usage.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { bud.Close() })
-	d := &conductorDeps{
-		a: &app{
-			routing: config.Routing{
-				Brain: config.BrainConfig{Model: "haiku", ContextThresholdPct: 70},
-				Tiers: map[string]string{"haiku": "haiku"},
-			},
-			tracker:  bud,
-			channels: map[string]channel.Channel{},
-		},
-		gate:     shipgate.New(shipgate.ModeOff),
-		emb:      replEmbedder{},
-		managers: map[string]*managed{},
-		reg:      newTaskRegistry(context.Background(), 4, nil),
-	}
-
-	if _, err := callTool(t, d, "dispatch", map[string]any{
-		"project": "proj1", "cli": "claude",
-		"message": "refactor the loader architecture", "risk": "edit",
-	}); err != nil {
-		t.Fatalf("dispatch: %v", err)
-	}
-
-	rows, err := bud.OutcomesSince(context.Background(), time.Time{})
-	if err != nil {
-		t.Fatalf("read outcomes: %v", err)
-	}
-	if len(rows) != 1 {
-		t.Fatalf("want 1 outcome row, got %d", len(rows))
-	}
-	o := rows[0]
-	if o.CLI != "claude" || o.Thread != "claude" || o.Risk != "edit" || o.Background {
-		t.Fatalf("outcome row mismatch: %+v", o)
-	}
-	if o.ErrorKind != "" {
-		t.Fatalf("success must record empty error kind, got %q", o.ErrorKind)
-	}
-	if o.TaskID == "" {
-		t.Fatal("awaited dispatch outcome must carry its task id")
-	}
-	if !strings.Contains(o.Signals, "complex") {
-		t.Fatalf("signals must be extracted from the message (refactor => complex), got %q", o.Signals)
-	}
-	if o.TokensIn == 0 || o.DurationS < 0 {
-		t.Fatalf("tokens/duration must be recorded: %+v", o)
-	}
-}
-
-func TestDispatchOllamaAppendsOutcomeRow(t *testing.T) {
-	bud, err := budget.New(filepath.Join(t.TempDir(), "usage.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { bud.Close() })
-	cap := &captureChannel{}
-	d := &conductorDeps{
-		gate: shipgate.New(shipgate.ModeOff),
-		a: &app{
-			channels: map[string]channel.Channel{"ollama": cap},
-			tracker:  bud,
-			routing:  config.Routing{Brain: config.BrainConfig{Model: "qwen2.5-coder:7b"}},
-		},
-	}
-	if _, err := callTool(t, d, "dispatch", map[string]any{
-		"cli": "ollama", "message": "say pong", "risk": "read",
-	}); err != nil {
-		t.Fatalf("ollama dispatch: %v", err)
-	}
-	rows, err := bud.OutcomesSince(context.Background(), time.Time{})
-	if err != nil || len(rows) != 1 {
-		t.Fatalf("want 1 outcome row, got %d (%v)", len(rows), err)
-	}
-	if rows[0].CLI != "ollama" || rows[0].Thread != "" || rows[0].Model != "qwen2.5-coder:7b" {
-		t.Fatalf("ollama outcome mismatch: %+v", rows[0])
-	}
-}
-
-func TestRateDispatchStampsMostRecentOutcome(t *testing.T) {
-	bud, err := budget.New(filepath.Join(t.TempDir(), "usage.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { bud.Close() })
-	ctx := context.Background()
-	for _, o := range []budget.Outcome{
-		{Thread: "codex", CLI: "codex"},
-		{Thread: "codex", CLI: "codex"},
-	} {
-		if err := bud.RecordOutcome(ctx, o); err != nil {
-			t.Fatal(err)
-		}
-	}
-	d := &conductorDeps{gate: shipgate.New(shipgate.ModeOff), a: &app{tracker: bud}}
-
-	res, err := callTool(t, d, "rate_dispatch", map[string]any{
-		"thread_or_task": "codex", "ok": true, "note": "clean implement",
-	})
-	if err != nil {
-		t.Fatalf("rate_dispatch: %v", err)
-	}
-	if res["rated"] != true {
-		t.Fatalf("want rated=true, got %v", res)
-	}
-	rows, _ := bud.OutcomesSince(ctx, time.Time{})
-	if rows[0].Rating != "good" || rows[0].Note != "clean implement" {
-		t.Fatalf("most recent codex outcome must carry the rating: %+v", rows[0])
-	}
-	if rows[1].Rating != "" {
-		t.Fatalf("older outcome must stay unrated: %+v", rows[1])
-	}
-
-	// Unknown ref is a loud error; missing arg too.
-	if _, err := callTool(t, d, "rate_dispatch", map[string]any{"thread_or_task": "ghost", "ok": false}); err == nil {
-		t.Fatal("unknown thread/task must error")
-	}
-	if _, err := callTool(t, d, "rate_dispatch", map[string]any{"ok": true}); err == nil {
-		t.Fatal("missing thread_or_task must error")
-	}
-}
-
 func TestDispatchBackgroundRejectsShipAndOllama(t *testing.T) {
 	d := &conductorDeps{gate: shipgate.New(shipgate.ModeOff)}
 	_, err := callTool(t, d, "dispatch", map[string]any{
@@ -1000,7 +772,7 @@ func TestDispatchAwaitedQueuesBehindBusyThread(t *testing.T) {
 			tracker:  bud,
 			channels: map[string]channel.Channel{},
 		},
-		gate: shipgate.New(shipgate.ModeOff), emb: replEmbedder{},
+		gate: shipgate.New(shipgate.ModeOff), emb: stubEmbedder{},
 		managers: map[string]*managed{}, reg: reg,
 	}
 	// t1: blocking background task holding the thread.
@@ -1074,7 +846,7 @@ func TestDispatchAwaitedDetachesOnCancel(t *testing.T) {
 			tracker:  bud,
 			channels: map[string]channel.Channel{},
 		},
-		gate: shipgate.New(shipgate.ModeOff), emb: replEmbedder{},
+		gate: shipgate.New(shipgate.ModeOff), emb: stubEmbedder{},
 		managers: map[string]*managed{}, reg: reg,
 	}
 	var handler func(context.Context, json.RawMessage) (any, error)
@@ -1156,7 +928,7 @@ func TestCollectSingleTaskLifecycle(t *testing.T) {
 func TestBackgroundDispatchRoundtrip(t *testing.T) {
 	// Full conductor-level lifecycle against a real (fake) CLI subprocess:
 	// dispatch background → immediate task handle → piggyback on thread_status
-	// → collect the finished result → outcome row carries the task id.
+	// → collect the finished result.
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("FAKEAGENT_TEXT", "bg-done")
@@ -1186,7 +958,7 @@ func TestBackgroundDispatchRoundtrip(t *testing.T) {
 			tracker:  bud,
 			channels: map[string]channel.Channel{},
 		},
-		gate: shipgate.New(shipgate.ModeOff), emb: replEmbedder{},
+		gate: shipgate.New(shipgate.ModeOff), emb: stubEmbedder{},
 		managers: map[string]*managed{},
 		reg:      newTaskRegistry(context.Background(), 4, nil),
 	}
@@ -1228,15 +1000,6 @@ func TestBackgroundDispatchRoundtrip(t *testing.T) {
 	}
 	if results, _ := all["results"].([]any); len(results) != 0 {
 		t.Fatalf("claimed task must not resurface in collect all, got %v", all["results"])
-	}
-
-	// Outcome row: background flag + task id.
-	rows, err := bud.OutcomesSince(context.Background(), time.Time{})
-	if err != nil || len(rows) != 1 {
-		t.Fatalf("want 1 outcome row, got %d (%v)", len(rows), err)
-	}
-	if !rows[0].Background || rows[0].TaskID != taskID || rows[0].CLI != "claude" {
-		t.Fatalf("background outcome row mismatch: %+v", rows[0])
 	}
 }
 
@@ -1355,7 +1118,7 @@ func TestDispatchParallelCombinesResults(t *testing.T) {
 			tracker:  bud,
 			channels: map[string]channel.Channel{},
 		},
-		gate: shipgate.New(shipgate.ModeOff), emb: replEmbedder{},
+		gate: shipgate.New(shipgate.ModeOff), emb: stubEmbedder{},
 		managers: map[string]*managed{},
 		reg:      newTaskRegistry(context.Background(), 4, nil),
 	}
@@ -1420,7 +1183,7 @@ func TestDispatchParallelPerTaskFailures(t *testing.T) {
 			tracker:  bud,
 			channels: map[string]channel.Channel{},
 		},
-		gate: shipgate.New(shipgate.ModeOff), emb: replEmbedder{},
+		gate: shipgate.New(shipgate.ModeOff), emb: stubEmbedder{},
 		managers: map[string]*managed{},
 		reg:      newTaskRegistry(context.Background(), 4, nil),
 	}

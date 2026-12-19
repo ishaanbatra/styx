@@ -36,7 +36,7 @@ func (f *fakeInner) BudgetState(_ context.Context) (Budget, error) {
 	return Budget{UsedPct: 42.0}, nil
 }
 
-// TestWithProgress_NarratesSendAndForwards verifies that a non-interactive Send:
+// TestWithProgress_NarratesSendAndForwards verifies that a Send:
 //
 //	(a) forwards the exact request to the inner channel,
 //	(b) returns the inner channel's Response unchanged,
@@ -84,32 +84,6 @@ func TestWithProgress_NarratesSendAndForwards(t *testing.T) {
 	// Done line mentions returned tokens
 	if !strings.Contains(out, "returned") {
 		t.Errorf("output does not contain 'returned':\n%s", out)
-	}
-}
-
-// TestWithProgress_Interactive_SkipsProgress verifies that for an interactive
-// request the buffer stays empty but the inner channel is still called.
-func TestWithProgress_Interactive_SkipsProgress(t *testing.T) {
-	var buf bytes.Buffer
-	tr := progress.New(&buf, false, true)
-
-	inner := &fakeInner{name: "mock", respText: ""}
-	deco := &WithProgress{Inner: inner, Tracker: tr, Label: "testlabel"}
-
-	req := Request{Prompt: "build something", Interactive: true}
-	_, err := deco.Send(context.Background(), req)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	// inner was still called
-	if inner.callCount != 1 {
-		t.Errorf("inner.callCount = %d, want 1", inner.callCount)
-	}
-
-	// buffer is empty — no progress output for interactive requests
-	if buf.Len() != 0 {
-		t.Errorf("expected empty buffer for interactive request, got:\n%s", buf.String())
 	}
 }
 
@@ -198,26 +172,16 @@ func TestWithTimeoutCancelsSlowSend(t *testing.T) {
 	}
 }
 
-func TestWithTimeoutSkipsInteractive(t *testing.T) {
-	// Interactive sends hand over the terminal; they must never be timed out.
-	w := &WithTimeout{Inner: &fakeOK{}, D: time.Nanosecond}
-	if _, err := w.Send(context.Background(), Request{Interactive: true}); err != nil {
-		t.Fatalf("interactive send timed out: %v", err)
-	}
-}
-
 func TestWithMemoryGuard(t *testing.T) {
 	tests := []struct {
-		name        string
-		level       memguard.Level
-		interactive bool
-		wantCalls   int
-		wantKind    ErrorKindLabel
+		name      string
+		level     memguard.Level
+		wantCalls int
+		wantKind  ErrorKindLabel
 	}{
 		{name: "critical refuses", level: memguard.Critical, wantCalls: 0, wantKind: ErrKindMemPressure},
 		{name: "warn passes through", level: memguard.Warn, wantCalls: 1},
 		{name: "normal passes through", level: memguard.Normal, wantCalls: 1},
-		{name: "interactive critical passes through", level: memguard.Critical, interactive: true, wantCalls: 1},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -226,7 +190,7 @@ func TestWithMemoryGuard(t *testing.T) {
 				Inner: inner,
 				Level: func() memguard.Level { return tt.level },
 			}
-			resp, err := w.Send(context.Background(), Request{Interactive: tt.interactive})
+			resp, err := w.Send(context.Background(), Request{})
 			if inner.callCount != tt.wantCalls {
 				t.Fatalf("inner call count = %d, want %d", inner.callCount, tt.wantCalls)
 			}
@@ -253,15 +217,4 @@ func TestWithMemoryGuard(t *testing.T) {
 			}
 		})
 	}
-}
-
-// fakeOK returns immediately.
-type fakeOK struct{}
-
-func (*fakeOK) Name() string { return "ok" }
-func (*fakeOK) BudgetState(context.Context) (Budget, error) {
-	return Budget{}, nil
-}
-func (*fakeOK) Send(context.Context, Request) (Response, error) {
-	return Response{Text: "ok"}, nil
 }

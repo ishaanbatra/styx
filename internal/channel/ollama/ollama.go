@@ -18,12 +18,8 @@ import (
 	"github.com/ishaanbatra/styx/internal/channel"
 )
 
-const (
-	defaultBaseURL = "http://localhost:11434"
-
-	// DefaultTimeout bounds one local model generation.
-	DefaultTimeout = 15 * time.Minute
-)
+// DefaultTimeout bounds one local model generation.
+const DefaultTimeout = 15 * time.Minute
 
 // goos is a package-level alias so tests can exercise non-darwin behavior.
 var goos = runtime.GOOS
@@ -35,10 +31,7 @@ type Channel struct {
 	client    *http.Client
 }
 
-// New returns a Channel pointing at the default localhost endpoint.
-func New(keepAlive string) *Channel { return NewWithBaseURL(defaultBaseURL, keepAlive) }
-
-// NewWithBaseURL is used in tests / non-default deployments.
+// NewWithBaseURL returns a Channel for the Ollama server at base.
 func NewWithBaseURL(base, keepAlive string) *Channel {
 	return &Channel{
 		baseURL:   strings.TrimRight(base, "/"),
@@ -77,9 +70,6 @@ type chatResponse struct {
 
 // Send implements channel.Channel.
 func (c *Channel) Send(ctx context.Context, req channel.Request) (channel.Response, error) {
-	if req.Interactive {
-		return channel.Response{}, errors.New("ollama channel does not support interactive mode")
-	}
 	if err := c.ensureUp(ctx); err != nil {
 		return channel.Response{}, &channel.ClassifiedError{Kind: channel.ErrKindOther, Err: err}
 	}

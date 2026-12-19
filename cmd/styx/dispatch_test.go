@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ishaanbatra/styx/internal/channel"
+	"github.com/ishaanbatra/styx/internal/config"
 	"github.com/ishaanbatra/styx/internal/memory"
 	"github.com/ishaanbatra/styx/internal/modelsync"
 )
@@ -84,4 +86,60 @@ func TestMaybeRefreshModels_RecordsCorrection(t *testing.T) {
 	if !found {
 		t.Errorf("expected a routing-preference correction memory, got %+v", items)
 	}
+}
+
+func TestAllReposResolve(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	if err := config.SaveProjects([]config.Project{
+		{ID: "alpha", Name: "alpha", Path: t.TempDir()},
+		{ID: "beta", Name: "beta", Path: t.TempDir()},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name   string
+		tokens []string
+		wantOK bool
+	}{
+		{"all resolve", []string{"alpha", "beta"}, true},
+		{"single resolves", []string{"alpha"}, true},
+		{"one token unknown", []string{"alpha", "nope-xyz"}, false},
+		{"utterance (none resolve)", []string{"fix", "the", "bug"}, false},
+		{"empty", nil, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := allReposResolve(tt.tokens)
+			if ok != tt.wantOK {
+				t.Fatalf("ok = %v, want %v (got=%v)", ok, tt.wantOK, got)
+			}
+			if ok && len(got) != len(tt.tokens) {
+				t.Errorf("returned tokens = %v, want len %d", got, len(tt.tokens))
+			}
+			if !ok && got != nil {
+				t.Errorf("expected nil tokens on false, got %v", got)
+			}
+		})
+	}
+}
+
+// stubEmbedder is the fixed-vector embedder shared by conductor tests.
+type stubEmbedder struct{}
+
+func (stubEmbedder) Embed(context.Context, string) ([]float32, error) {
+	return []float32{1, 0, 0}, nil
+}
+
+// recordingChannel is a channel stub that remembers its last request.
+type recordingChannel struct{ last channel.Request }
+
+func (r *recordingChannel) Name() string { return "rec" }
+
+func (r *recordingChannel) BudgetState(context.Context) (channel.Budget, error) {
+	return channel.Budget{}, nil
+}
+
+func (r *recordingChannel) Send(_ context.Context, req channel.Request) (channel.Response, error) {
+	r.last = req
+	return channel.Response{Text: "ok"}, nil
 }

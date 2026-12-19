@@ -12,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ishaanbatra/styx/internal/brain"
 	"github.com/ishaanbatra/styx/internal/config"
 	"github.com/ishaanbatra/styx/internal/memory"
 	"github.com/ishaanbatra/styx/internal/modelsync"
@@ -59,10 +58,7 @@ func cmdDoctor(args []string) error {
 		fmt.Println("ok state migration checked (project ID paths)")
 	}
 
-	for _, card := range brain.Cards {
-		if card.Bin == "" {
-			continue // ollama is probed via HTTP below.
-		}
+	for _, card := range cliCards {
 		if _, err := exec.LookPath(card.Bin); err != nil {
 			fmt.Printf("x %s not found on PATH\n", card.Bin)
 			healthy = false
@@ -78,7 +74,7 @@ func cmdDoctor(args []string) error {
 			mode = "styx-maintained continuity"
 		}
 		if len(missing) > 0 {
-			fmt.Printf("! %s %s - knowledge stale: --help missing %v (CLI updated? refresh internal/brain/cards.go) - %s\n",
+			fmt.Printf("! %s %s - knowledge stale: --help missing %v (CLI updated? refresh cmd/styx/cli_cards.go) - %s\n",
 				card.Bin, firstLine(version), missing, mode)
 			healthy = false
 		} else {
@@ -91,7 +87,7 @@ func cmdDoctor(args []string) error {
 	required := requiredOllamaModels(r)
 	tags, err := fetchOllamaTags(r.Ollama.Host)
 	if err != nil {
-		fmt.Printf("x ollama unreachable: %v (REPL will degrade to ask-the-user routing)\n", err)
+		fmt.Printf("x ollama unreachable: %v (memory recall and the stall watcher need it)\n", err)
 		return reportDoctor(false)
 	}
 	missing := ollamaModelsMissing(tags, required)
@@ -178,7 +174,7 @@ func probeOutput(bin string, args ...string) string {
 // that subcommand's own --help; subHelp(sub) fetches it so those flags verify
 // against the union of the top-level and subcommand help. subHelp is only
 // invoked for cards that declare subcommand entries.
-func missingFlags(help string, card brain.Card, subHelp func(sub string) string) []string {
+func missingFlags(help string, card cliCard, subHelp func(sub string) string) []string {
 	surface := help
 	for _, f := range card.ExpectedFlags {
 		if !strings.HasPrefix(f, "-") {

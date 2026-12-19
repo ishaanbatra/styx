@@ -114,108 +114,8 @@ func TestRoute_NoMatchDefaultsToOllama(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if dec.Channel != "ollama" {
-		t.Errorf("default channel = %s, want ollama", dec.Channel)
-	}
-}
-
-func TestRoute_ParallelRule(t *testing.T) {
-	r := newRouter(
-		[]config.Rule{
-			{Verb: "review", Parallel: []string{"claude:sonnet-4-6", "codex:gpt-5"}, SynthesizeWith: "claude:sonnet-4-6"},
-		},
-		config.BudgetCaps{},
-		nil,
-	)
-	dec, err := r.Route(context.Background(), Request{Verb: "review"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !dec.Parallel {
-		t.Fatal("expected Parallel=true")
-	}
-	wantTargets := []ChannelModel{{"claude", "sonnet-4-6"}, {"codex", "gpt-5"}}
-	if diff := cmp.Diff(wantTargets, dec.ParallelTargets); diff != "" {
-		t.Errorf("ParallelTargets mismatch:\n%s", diff)
-	}
-	if dec.SynthesizeWith.Channel != "claude" || dec.SynthesizeWith.Model != "sonnet-4-6" {
-		t.Errorf("SynthesizeWith = %+v, want claude:sonnet-4-6", dec.SynthesizeWith)
-	}
-}
-
-func TestRoute_ParallelAvailabilityAndFallbacks(t *testing.T) {
-	rule := config.Rule{
-		Verb:           "review",
-		Parallel:       []string{"claude:sonnet", "codex:gpt-5"},
-		Fallback:       []string{"codex:gpt-5-mini", "agy:gemini-pro", "ollama:qwen"},
-		SynthesizeWith: "claude:sonnet",
-	}
-	tests := []struct {
-		name       string
-		caps       config.BudgetCaps
-		used       map[string]float64
-		broken     map[string]bool
-		fallback   []string
-		want       []ChannelModel
-		degraded   bool
-		reasonBits []string
-	}{
-		{
-			name:     "available targets remain unchanged",
-			want:     []ChannelModel{{Channel: "claude", Model: "sonnet"}, {Channel: "codex", Model: "gpt-5"}},
-			degraded: false,
-		},
-		{
-			name:       "over-cap slot is substituted",
-			caps:       config.BudgetCaps{Claude: config.ChannelCap{CapPct: 80}},
-			used:       map[string]float64{"claude": 90},
-			want:       []ChannelModel{{Channel: "agy", Model: "gemini-pro"}, {Channel: "codex", Model: "gpt-5"}},
-			degraded:   true,
-			reasonBits: []string{"slot 1", "claude:sonnet", "over-cap", "substituted agy:gemini-pro"},
-		},
-		{
-			name:       "breaker-open slot skips colliding fallback",
-			broken:     map[string]bool{"claude": true},
-			want:       []ChannelModel{{Channel: "agy", Model: "gemini-pro"}, {Channel: "codex", Model: "gpt-5"}},
-			degraded:   true,
-			reasonBits: []string{"slot 1", "breaker-open", "substituted agy:gemini-pro"},
-		},
-		{
-			name:       "no non-colliding substitute keeps target",
-			caps:       config.BudgetCaps{Claude: config.ChannelCap{CapPct: 80}},
-			used:       map[string]float64{"claude": 90},
-			fallback:   []string{"codex:gpt-5-mini"},
-			want:       []ChannelModel{{Channel: "claude", Model: "sonnet"}, {Channel: "codex", Model: "gpt-5"}},
-			degraded:   true,
-			reasonBits: []string{"slot 1", "over-cap", "no available non-colliding fallback", "kept target"},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			testRule := rule
-			if tt.fallback != nil {
-				testRule.Fallback = tt.fallback
-			}
-			r := newRouter([]config.Rule{testRule}, tt.caps, tt.used)
-			r.Breaker = availabilityBreaker(tt.broken)
-
-			dec, err := r.Route(context.Background(), Request{Verb: "review"})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if diff := cmp.Diff(tt.want, dec.ParallelTargets); diff != "" {
-				t.Fatalf("ParallelTargets mismatch (-want +got):\n%s", diff)
-			}
-			if dec.Degraded != tt.degraded {
-				t.Fatalf("Degraded = %v, want %v", dec.Degraded, tt.degraded)
-			}
-			for _, bit := range tt.reasonBits {
-				if !contains(dec.Reason, bit) {
-					t.Errorf("Reason %q does not contain %q", dec.Reason, bit)
-				}
-			}
-		})
+	if dec.Channel != "ollama" || dec.Model != "qwen2.5-coder:7b" {
+		t.Errorf("default target = %s:%s, want ollama:qwen2.5-coder:7b", dec.Channel, dec.Model)
 	}
 }
 
@@ -247,20 +147,6 @@ func TestRoute_CarriesEffort(t *testing.T) {
 	}
 	if got := effort.String(); got != "high" {
 		t.Errorf("Effort = %q, want high", got)
-	}
-}
-
-func TestExplain_DescribesPickedRule(t *testing.T) {
-	r := newRouter(
-		[]config.Rule{
-			{Verb: "plan", Use: "claude:sonnet-4-6"},
-		},
-		config.BudgetCaps{},
-		nil,
-	)
-	out := r.Explain(context.Background(), Request{Verb: "plan"})
-	if !contains(out, "claude:sonnet-4-6") || !contains(out, "rule") {
-		t.Errorf("Explain output missing expected content:\n%s", out)
 	}
 }
 
@@ -380,13 +266,4 @@ func TestNextAvailableFallbackRechecksCapsAndBreakers(t *testing.T) {
 	if target, ok := r.NextAvailableFallback(context.Background(), decision); ok {
 		t.Fatalf("circuit-open fallback returned as available: %+v", target)
 	}
-}
-
-func contains(s, sub string) bool {
-	for i := 0; i+len(sub) <= len(s); i++ {
-		if s[i:i+len(sub)] == sub {
-			return true
-		}
-	}
-	return false
 }

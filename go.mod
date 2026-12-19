@@ -6,7 +6,6 @@ require (
 	github.com/BurntSushi/toml v1.3.2
 	github.com/charmbracelet/huh v1.0.0
 	github.com/creativeprojects/go-selfupdate v1.6.0
-	github.com/danieljoos/wincred v1.2.3
 	github.com/gofrs/flock v0.13.0
 	github.com/google/go-cmp v0.7.0
 	github.com/mattn/go-isatty v0.0.20

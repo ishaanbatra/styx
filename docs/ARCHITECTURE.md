@@ -3,9 +3,8 @@ owns:
   - "cmd/styx/**"
   - "internal/**"
   - "testdata/**"
-  - "eval/**"
   - "e2e/**"
-last_verified: 2026-07-25 # research convergence repair verified
+last_verified: 2026-12-18 # unused-feature cleanup: conductor + ship surface
 ---
 
 # Styx Architecture
@@ -17,43 +16,54 @@ code change that alters behavior described here.
 
 ## System overview
 
-Styx is a Go CLI that routes dev work between five AI channels — claude
-(Anthropic CLI), codex (OpenAI CLI), agy (Google Antigravity CLI), ollama
-(local HTTP), and MLX (local `mlx_lm.generate` subprocess) — using a
-hand-curated rules table with budget-aware fallback.
+Styx is a Go CLI that puts a conductor — Claude Code or Codex, launched by
+bare `styx` — in front of five AI channels: claude (Anthropic CLI), codex
+(OpenAI CLI), agy (Google Antigravity CLI), ollama (local HTTP), and MLX
+(local `mlx_lm.generate` subprocess). The conductor decides which channel
+gets which work, steered by `guidance.md`; styx gives it the tools to act on
+that decision (`styx mcp`), keeps the budget ledger, and holds per-project
+memory and agent threads.
 
 ```
 argv ──► cmd/styx/main.go (global flags: --quiet --verbose --project --dir --host)
-              │ bare `styx` launches the conductor (`styx repl` for the
-              │ classic REPL); otherwise ensureFirstRun():
-              │ first-run onboard/seed ~/.config/styx/routing.toml,
-              │ then unchanged v0.1→v0.2 upgrade checks
+              │ ensureFirstRun(): first-run onboard/seed
+              │ ~/.config/styx/routing.toml, then routing upgrade checks
               ▼
         cmd/styx/dispatch.go
-              │ no-app verbs (help, doctor, project, route, budget, check, runs, execute…)
+              │ no-app verbs (help, version, upgrade, update, project, budget,
+              │               prefs, doctor, watch, hook)
               │ app verbs → loadApp(): routing.toml + budget.Tracker + router + channels
+              │               (launch/resume/bare styx, mcp, ship, graphify)
               ▼
-        internal/router.Route(verb, signals) ──► Decision{channel, model, fallback…}
-              │                                       ▲
-              │                          internal/signals.Extract (pure tagger)
-              ▼
+   bare `styx` ─► internal/launcher ─► host CLI (claude | codex)
+                                          │ MCP stdio
+                                          ▼
+                                   `styx mcp` (cmd/styx/mcp*.go)
+              dispatch / dispatch_parallel / collect / thread_status
+              budget_status / channel_health / recall / memory_save / pipeline_run
+                                          │
+              ┌───────────────────────────┴──────────────────────┐
+              ▼                                                  ▼
+   internal/agent (persistent threads)              one-shot local task
+              │                                                  │
+              ▼                                                  ▼
         internal/channel (decorated: WithProgress → WithMemoryGuard → WithTimeout/raw)
-              ├── channel/claude   exec `claude -p` / interactive
+              ├── channel/claude   exec `claude -p`
               ├── channel/codex    exec `codex exec`
               ├── channel/agy      exec `agy -p --dangerously-skip-permissions [--model <name>]`
               ├── channel/mlx      exec `mlx_lm.generate` (load → generate → exit)
               └── channel/ollama   configured HTTP endpoint (resident daemon; auto-launches the app)
 ```
 
-Every send is recorded in the budget DB; routing degrades down each rule's
-fallback chain when a channel is over its message caps.
+Every send is recorded in the budget DB. `internal/router` and the rules in
+`routing.toml` now serve one caller: the PR title/body drafting that `ship`
+does itself.
 
 ## cmd/styx — verbs and app wiring
 
-One file per verb (`research.go`, `debug.go`, `dead_code.go`, `map_impact.go`, `cross_repo.go`, `plan.go`, `build.go`, `review.go`,
-`auto.go`, `ship.go`, `grunt.go`, `intel.go`, `budget.go`, `check.go`, `doctor.go`,
-`learn.go`, `repl.go`, `launch.go`, `runs.go`, …).
-Shared pieces:
+One file per verb (`launch.go`, `ship.go`, `mcp.go`, `budget.go`, `prefs.go`,
+`doctor.go`, `project.go`, `graphify.go`, `watch.go`, `hook.go`, `update.go`,
+`upgrade.go`). Shared pieces:
 
 - `main.go` — `parseGlobalFlags` strips `--quiet`/`--verbose` plus
   `--project <alias>` / `--dir <path>` / `--host claude|codex`;
@@ -61,8 +71,7 @@ Shared pieces:
   queries never create or migrate user configuration;
   `ensureFirstRun` seeds config; bare
   `styx` constructs the app and calls `cmdLaunch(a)`, handing off to the
-  configured conductor host (see "Launcher" below) — `styx repl` is the only way
-  to reach the classic v0.2 REPL loop now; errors exit 1 with a `styx:`
+  configured conductor host (see "Launcher" below); errors exit 1 with a `styx:`
   prefix. Declares the linker-stampable `var styxVersion = "0.4.0-dev"` and
   resolves its display value in this order: a non-development linker stamp,
   the Go build info's tagged module version (for `go install ...@latest`), a
@@ -78,24 +87,22 @@ Shared pieces:
   `models.json` is stale and reloads routing if a de-pin migration ran, then
   shares the budget tracker with the router for both cap checks and
   3-failures-in-10-minutes circuit breaking. `rawChannel()` unwraps the
-  progress decorator for orchestration verbs that narrate themselves, leaving
+  progress decorator for callers that narrate themselves, leaving
   memory-guard and timeout protection in place. `resolveGlobalTarget(arg)` combines a verb's
   positional target with global `--project` / `--dir` flags and routes every
   project-scoped verb through `internal/target.Resolve`; this replaces the old
   `resolveTarget` / `resolveProjectArg` split and removes the silent cwd
   fallback for failed explicit targets. `seedMessageLimits` applies
   routing.toml message caps (with built-in fallbacks) to the budget tracker.
-  The verb switch has explicit `repl` (→ `cmdREPL`, the classic v0.2 loop),
-  `launch` (→ `cmdLaunch`), and `resume` (→ `cmdResume`, first positional arg
-  as the optional session ID) cases. When no verb matches and every positional
-  token resolves to a registered project (`allReposResolve`), the dispatcher
-  now launches the conductor bound to those repos (first becomes the focus,
-  via `cmdLaunch`) rather than opening the REPL; otherwise the tokens are
-  treated as a one-shot utterance (`styx "fix the flaky test"` is an
-  utterance, not an error) handled by `cmdBrainTurn`. `mcp` and standalone
-  `ship` are also app verbs (need the full `app{router, tracker}` from
-  `loadApp()`) and are dispatched in the second switch alongside `auto`,
-  `research`, etc.
+  The verb switch has explicit `launch` (→ `cmdLaunch`) and `resume`
+  (→ `cmdResume`, first positional arg as the optional session ID) cases.
+  When no verb matches and every positional token resolves to a registered
+  project (`allReposResolve`), the dispatcher launches the conductor bound to
+  those repos (first becomes the focus, via `cmdLaunch`); otherwise it
+  returns an `unknown verb or project` error pointing at `styx help` —
+  free-form requests belong inside the conductor session. `mcp`, `ship`, and
+  `graphify` are also app verbs (they need the full `app{router, tracker}`
+  from `loadApp()`) and are dispatched in the second switch.
 - `update.go` — the first-tier `styx update` verb rejects development builds
   and Scoop/WinGet-owned executables, then uses `go-selfupdate` to replace the
   current binary from `ishaanbatra/styx` releases after verifying its archive
@@ -115,8 +122,7 @@ Shared pieces:
   non-TTY error) whenever stdin isn't a character device, per the var-swappable
   `stdinIsTTY func() bool` (tests stub it; production stats `os.Stdin` and checks
   `os.ModeCharDevice`). It then resolves the focus project
-  exactly like `newREPLSession`'s seed
-  resolution (first repo by alias, or `resolveGlobalTarget("")` for bare
+  (first repo by alias, or `resolveGlobalTarget("")` for bare
   `styx` so cwd still works). Uniquely among verbs, bare `styx` outside any
   git repository does not error: `resolveLaunchTarget` catches
   `project.ErrNotInGitRepo` (implicit-cwd case only — explicit repo args and
@@ -125,23 +131,24 @@ Shared pieces:
   narrating via `logStatus`; project-scoped MCP tools then require a
   registered repo per-call. Resolves any extra repos — passed to the
   launcher as `Opts.ExtraRepos` (rendered as `--add-dir` flags on either host)
-  and folded into the guidance as a note telling the brain to
+  and folded into the guidance as a note telling the conductor to
   also pass them as the MCP `dispatch` tool's `extra_roots` so dispatched
   agent threads get the same access → fire background graph builds for stale bound repos
   (`ensureGraphsFresh`, see Graph section) → loads `internal/guidance.Load(project.Path)`,
-  appends `recallRoutingPrefs(a)` output when non-empty, resolves the running
+  folds in the saved-preference sections from `recallRoutingPrefs()` and
+  `recallUserPrefs()` when non-empty, resolves the running
   `styx` binary via `os.Executable()`, selects a host using global `--host` >
   `[conductor] host` > `claude` precedence, rejects unknown values with the
   supported host list, narrates Codex's guidance-only route-gate degradation,
   and calls that host's `Launch(ctx, launcher.Opts{...})`.
-  `recallRoutingPrefs(a *app) string` opens the global memory store + ollama
-  embedder exactly as `newREPLSession` does (`repl.go`), calls
-  `memory.Recall(ctx, emb, "routing preference", 5, glob)`, and joins hit text
-  with `"\n- "`. It is a pure enhancement: any failure (store open, recall) is
-  narrated via `logStatus` and yields `""` rather than blocking the launch.
-- `default_routing.go` — the seeded `routing.toml` content (`defaultRoutingTOML`).
-  Its `[ollama]` block leaves `host` blank so `OLLAMA_HOST` and then the
-  built-in loopback endpoint remain the runtime defaults, sets chat/brain
+  Both recall helpers are `topLearnedPrefs(kind)`: open the global memory
+  store, take `TopByKind(kind, 5)` (kind-exact, no embedder, so it works with
+  ollama down), and join the texts. They are a pure enhancement: any failure
+  is narrated via `logStatus` and yields `""` rather than blocking the launch.
+- `default_routing.go` — the seeded `routing.toml` content (`defaultRoutingTOML`):
+  budget caps, model tiers, local-model and conductor settings, and rules for
+  `pr.title`/`pr.body` only. Its `[ollama]` block leaves `host` blank so `OLLAMA_HOST` and then the
+  built-in loopback endpoint remain the runtime defaults, sets local-model
   residency to `keep_alive = "5m"`, and leaves startup model preloading off,
   prioritizing memory headroom for cloud CLI subprocesses; users with spare
   RAM can opt into an explicit endpoint, longer residency, or
@@ -159,108 +166,48 @@ Shared pieces:
   `exec.LookPath` and Ollama via its local `/api/tags` endpoint, preselects a
   `huh` subscription multi-select, and atomically writes a comment-preserving,
   hand-editable tailored routing file. Its pure `TailorRouting` filters or
-  promotes targets around unavailable channels (including parallel review
-  synthesis); seeded MLX primaries stay optimistic because missing binaries
+  promotes targets around unavailable channels; seeded MLX primaries stay optimistic because missing binaries
   fall through at runtime, while their fallback lists are limited to selected
   subscriptions (or replenished from those subscriptions if filtering would
   leave none). Installer confirms are default-off and use bounded
   `exec.CommandContext` argument vectors with streamed I/O, never shell
   interpolation or `sudo`. Routing migrations remain owned exclusively by
   `config.UpgradeRoutingFile` and run afterward unchanged.
-- `grunt.go` — `cmdOneShot` serves grunt/think/explain/summarize/critique;
-  `sendWithFallback` records each attempt in the budget DB with a classified
-  error kind, then resolves the next fallback lazily through
-  `Router.NextAvailableFallback` so every hop rechecks budget caps and the
-  circuit breaker. A failed budget write is narrated without changing the
-  channel result.
 - `doctor.go` — `cmdDoctor` runs model refresh/de-pin migration, preflights
-  local CLIs against the brain capability cards, reports whether each CLI runs
+  local CLIs against the flag cards in `cli_cards.go` (the flags styx passes
+  to each CLI, so an upstream rename shows up as drift), reports whether each CLI runs
   with native resume or styx-maintained continuity, checks distinct configured
   Claude tier aliases with a cheap one-shot call, detects the optional
   `mlx_lm.generate` binary on PATH without making absence unhealthy, and
-  verifies that Ollama has both the brain model (`qwen2.5-coder:7b` by default)
-  and embedding model pulled. `--fix` pulls missing Ollama models; MLX cache
+  verifies that Ollama has both the local chat model (`[brain] model`,
+  `qwen2.5-coder:7b` by default) and the embedding model pulled. `--fix` pulls missing Ollama models; MLX cache
   inspection and model pre-download are explicitly deferred.
-- `learn.go` — `cmdLearn(a *app, args []string) error`, the `styx learn`
-  verb surface (second-tier switch, right after `intel`). Flags:
-  `--scorecard` (renders `internal/learn.Build(rows, 30).Render()` over
-  `a.tracker.OutcomesSince` for the trailing `scorecardWindow` = 30 days, no
-  memory store touched), `--list` (renders `KindRoutingPreference` +
-  `KindUserPreference` items via `memory.Store.TopByKind`, with id/source/
-  date/confidence so entries are addressable), `--forget <id>` (hard-deletes
-  via `memory.Store.Delete` — the reversibility guarantee), and bare
-  `styx learn`/`--dry-run` which route to `runLearn`, a deliberate
-  not-implemented stub (`"styx learn digest not implemented yet — use
-  --scorecard, --list, or --forget"`) until the digest lands. `--list` and
-  `--forget` share `openGlobalMemory()`, which opens (creating if needed)
-  `~/.config/styx/state/memory/global.db` — the same global store the
-  launcher's `recallRoutingPrefs` reads for guidance injection. Unknown
-  flags and a missing/non-numeric `--forget` id error immediately, naming
-  the bad flag/id.
-- `repl.go` — the conversational frontend and session core, now reached via
-  `styx repl` rather than bare `styx`. `cmdREPL` runs the persistent loop with
-  `/status`, `/budget`, `/threads`, `/watch`, `/why`,
-  `/audit`, `/repos`, `/focus`, and `/quit`; `cmdBrainTurn` runs a single utterance and exits. Each turn
-  recalls project/global memory, asks the local brain for an action, then
-  replies, dispatches to persistent agent threads, runs a wired pipeline,
-  performs an interactive handoff, or stores explicit memory. If the brain is
-  unavailable, the session asks the user for a manual thread choice instead of
-  failing closed. It also resolves brain tier names through `[tiers]` and
-  degrades hot fable usage to opus via `budget.Tracker.ModelCount`. Each
-  session also opens a per-project audit log and `/audit` tails the last 20
-  records. Session cleanup stores a best-effort distillation back to project
-  memory and closes open stores/logs.
-  Dispatch observability (Task 8): the session holds a `board *activity.Board`
-  wired into every bound `Manager` (`Board: s.board`) so every agent turn —
-  sync or background — records liveness. `/watch` renders
-  `activity.Render(board.Snapshot(), board.WatcherNote(), watchStall(), now)`.
-  On construction the session starts an `activity.Watcher` goroutine (off a
-  session-lifetime `ctx`/`cancel`, cancelled in cleanup) gated on
-  `routing.Watch.OllamaEnabled`, summarizing cross-agent liveness into the
-  board note. `runDispatches` streams a single dispatch inline as before, but
-  the parallel fan-out (>1 dispatch, board present) runs "quiet" — `printEvent`
-  suppressed — under an inline `activity.LiveRenderer` so a TTY's in-place
-  repaint never collides with streamed text; each agent's final `res.Text` is
-  printed after `LiveRenderer.Stop()`. `runOneDispatch` gained a `quiet` param
-  and returns that final text (empty when streaming inline). Watch config
-  helpers (`watchModel`/`watchInterval`/`watchStall`) read pre-extracted
-  routing fields with defaults so test sessions (no routing) fall back to
-  `activity.DefaultStall`/15s.
-  Disk mirror (Task 9): the session also holds `mirror func() error`, built in
-  `newREPLSession` via `activity.MirrorThrottle(s.board,
-  <StateDir>/watch/<seed.ID>.json, 2*time.Second)` — keyed by `seed.ID`, the
-  project resolved from cwd at session construction, not the mutable
-  `s.focus` (see the Activity section for why that's the path-consistency
-  guarantee `styx watch` relies on). `mirrorNow()` calls it and narrates any
-  write error via `logStatus`; it's called from `printEvent` (every streamed
-  event) and, during the quiet parallel span where `printEvent` never fires,
-  from a dedicated one-second `startMirrorTicker` goroutine bracketing the
-  `LiveRenderer` span in `runDispatches`.
-- `mcp.go` — MCP tool handlers, JSON schemas, tool assembly, and the `styx mcp`
-  command entry point. Defines `routeArgs` (Task, Verb, Signals, Project),
-  `routeResult` (Channel, Model, Effort, FallbackChain, Reasoning, Budget,
-  Degraded, plus v2 additive `ClassifiedSignals`, `Floor`, `TierPlan`,
-  `BlockedByBudget`, `RetryAfterS`), `budgetStatusArgs` (Channel),
-  `recordUsageArgs` (Channel, Messages, TokensIn, TokensOut, Verb, Model,
-  Success, Project, RunID), `recordResult` (Recorded, Budget), `budgetSnapshot`
-  (Channel, SessionCount/Limit, WeeklyCount/Limit, percentages, CooldownUntil,
-  Stale flag), `channelHealthArgs`/`channelHealthResult`, `getIntelArgs`/
-  `refreshIntelArgs`/`intelResult`, and `recallArgs`/`recallResult`; handler
-  functions `handleRoute()`, `handleBudgetStatus()`, `handleRecordUsage()`,
-  `handleChannelHealth()`, `handleGetIntel()`, `handleRefreshIntel()`,
-  `handleRecall()`, and `budgetSnapshotFor()` (package main). Handler logic is
-  kept simple: route decision + snapshot for one task, budget snapshot for one
-  or all five channels, record usage rows (Messages>1 appends N rows with
-  token totals on the first), channel health/failure/cooldown per channel,
-  intel read/rebuild per project, and decayed top-k memory recall. Project-
-  scoped tools (`get_intel`, `refresh_intel`, `recall`) resolve their
-  `project` argument via `resolveProjectStrict`, which never falls back to the
-  server's own cwd and returns a `channel.ClassifiedError` for an empty or
-  unknown project. `routeSchema`, `budgetStatusSchema`, `recordUsageSchema`,
-  `channelHealthSchema`, `getIntelSchema`, `refreshIntelSchema`, and
-  `recallSchema` are `map[string]any` JSON Schema objects passed as
-  `Tool.InputSchema`. `mcpTools(a *app)` assembles all seven handlers into
-  `[]mcpserver.Tool`, unmarshaling raw JSON arguments before each dispatch.
+- `prefs.go` — `cmdPrefs(args []string) error`, the `styx prefs` verb.
+  `ls` (the default) renders `KindRoutingPreference` + `KindUserPreference`
+  items from the global store via `memory.Store.TopByKind`, with
+  id/source/date/confidence so entries are addressable; `forget <id>`
+  hard-deletes one via `memory.Store.Delete`. Both go through
+  `openGlobalMemory()`, which opens (creating if needed)
+  `~/.config/styx/state/memory/global.db` — the same store the launcher's
+  `recallRoutingPrefs`/`recallUserPrefs` read for guidance injection. The
+  verb needs no routing or budget wiring, so it is dispatched before the
+  app is built. Unknown subcommands and a missing/non-numeric id error
+  immediately.
+- `mcp.go` — the budget/health/recall tool handlers, their JSON schemas, and
+  the `styx mcp` command entry point. Defines `budgetStatusArgs` (Channel),
+  `budgetSnapshot` (Channel, SessionCount/Limit, WeeklyCount/Limit,
+  percentages, CooldownUntil, Stale flag), `channelHealthArgs`/
+  `channelHealthResult`, and `recallArgs`/`recallResult`; handler functions
+  `handleBudgetStatus()`, `handleChannelHealth()`, `handleRecall()`, and
+  `budgetSnapshotFor()` (package main). Handler logic is kept simple: a
+  budget snapshot for one or all five channels, health/failure/cooldown per
+  channel, and decayed top-k memory recall. `recall` resolves its `project`
+  argument via `resolveProjectStrict`, which never falls back to the server's
+  own cwd and returns a `channel.ClassifiedError` for an empty or unknown
+  project. `budgetStatusSchema`, `channelHealthSchema`, and `recallSchema`
+  are `map[string]any` JSON Schema objects passed as `Tool.InputSchema`.
+  `mcpTools(a *app)` assembles the three handlers into `[]mcpserver.Tool`,
+  unmarshaling raw JSON arguments before each dispatch.
   `cmdMCP(a *app, args []string)` derives a cancellable root context
   (`ctx, cancel := context.WithCancel(...)`, `defer cancel()`), builds
   `d := newConductorDeps(a, ctx)` (rooting the background-task registry on that
@@ -270,54 +217,14 @@ Shared pieces:
   object-shaped successful result can carry live background status and a
   distinct loud `background_done` completion notice (see the Piggyback note
   under "Conductor MCP tools"). It
-  logs readiness to stderr via `logStatus` (naming all fourteen tools), and runs
+  logs readiness to stderr via `logStatus` (naming every registered tool), and runs
   `srv.Serve(ctx, os.Stdin, protocolOut)` where `protocolOut` is the real
   stdout captured before `os.Stdout` is pointed at `os.Stderr` for the
   server's lifetime — stdout carries the JSON-RPC protocol only, and the
   redirect makes that structural: a stray `fmt.Printf` in any reused
-  REPL/CLI code path (a pipeline's "✓ Brief saved" line was being parsed by
-  the host as protocol frames) lands on stderr instead of the wire. `const mcpServerVersion = "0.1.0"`. See the "MCP
-  server" and "Conductor MCP tools" sections below for the
-  route-v2 field shapes and value-shape decisions consumers must know.
-
-### Multi-project session
-
-A REPL session can be bound to more than one repo at a time. `replSession.bound` is
-a map from stable project ID to a per-repo slot (agent `Manager`, memory store,
-thread store) created on first reference by `bind(p)` — a lazy memoized helper
-that initialises only what is needed for that repo. `s.focus` is a pointer into
-`bound` naming the current primary repo; `proj()`, `mgr()`, and `mem()` are
-accessors that delegate to the focus slot. One session-global embedder, budget
-tracker, brain, run-id, and audit logger are shared across every bound repo.
-
-**Per-dispatch repo routing.** When the brain emits a dispatch with a non-empty
-`Dispatch.Project` field, the REPL resolves that name via `internal/target`,
-lazily binds the resulting repo, and dispatches on that repo's `Manager` instead
-of the focus repo's. Any `Dispatch.ExtraRoots` are forwarded through
-`DispatchSpec.ExtraRoots` and rendered as `--add-dir` flags by the agent layer
-(see `## Agent threads` and `## Channels`). An unresolvable name is wrapped in
-`errUnresolvedRepo` and routed through `askUserRoute` — the same escalation path
-as a brain `ErrNeedUser` — so the session surfaces the problem rather than
-silently falling back to the focus repo.
-
-**Cross-repo recall.** `Recall` spans every bound repo's memory store plus the
-global store, so a fact learned while working in one repo surfaces when the focus
-is elsewhere. Memory writes target the focus repo's store, tagged with its
-project ID.
-
-**Project-tagged audit.** A single audit logger is shared for the whole session;
-each record carries a `Project` field (the stable project ID of the repo
-actually touched) so one session audit stream can span repos and `/audit` can
-render the per-record project tag.
-
-**Slash commands.** `/repos` lists all bound repos, marking the current focus.
-`/focus <name>` resolves the given name, lazily binds it if needed, and flips
-`s.focus` to that repo. `/status` and `/threads` iterate all bound repos.
-
-**Launch binding.** `styx <repo...>` with every token resolving to a registered
-project opens the REPL bound to those repos (first becomes focus); see the
-dispatch.go bullet above. Naming a repo mid-conversation binds it lazily without
-restarting the session.
+  CLI code path lands on stderr instead of the wire.
+  `const mcpServerVersion = "0.1.0"`. See the "MCP server" and "Conductor MCP
+  tools" sections below for the value-shape decisions consumers must know.
 
 - `logStatus()` writes `[styx]` status lines to stderr unless `--quiet`;
   final results go to stdout and are never suppressed.
@@ -326,9 +233,8 @@ restarting the session.
 
 `channel.Channel` is the provider abstraction: `Name()`, `Send(ctx, Request)`,
 `BudgetState(ctx)`. `Request` carries model, optional pass-through reasoning
-effort, system, prompt, attachments, `Interactive` (hand the TTY to the child —
-build verb), `WorkingDir`, `Write` (let the channel edit files / run commands
-autonomously — the `implement` verb), and `ExtraRoots []string` (additional repo
+effort, system, prompt, attachments, `WorkingDir`, `Write` (let the channel
+edit files / run commands autonomously), and `ExtraRoots []string` (additional repo
 roots for cross-repo work: claude, codex, and agy each emit `--add-dir <root>`
 per non-empty entry; the process cwd stays `WorkingDir` — ExtraRoots is purely
 additive; for codex, `--add-dir` flags sit after the `exec` subcommand). Token
@@ -351,7 +257,7 @@ counts in `Response` are `len/4` estimates.
   `--dangerously-skip-permissions`.
 - `Write` requests grant autonomous file access: claude prepends
   `--dangerously-skip-permissions`; codex runs `exec --sandbox workspace-write`.
-  This is what lets the router send `implement` work to codex.
+  This is what lets an edit-risk dispatch hand work to codex.
 - Codex one-shot requests omit `--model` when routing supplies an empty model,
   deferring to the Codex CLI default; when `Request.Effort` is set, the adapter
   passes `-c model_reasoning_effort=<effort>`.
@@ -376,21 +282,19 @@ counts in `Response` are `len/4` estimates.
   streamed while also being captured for classified failures, so first-use
   Hugging Face download progress is visible during the active progress stage.
   Its stdout parser defensively removes `==========` framing and trailing
-  prompt/generation/peak-memory statistics. Interactive and write-capable
-  requests are unsupported `other` classified errors; budget state is the
+  prompt/generation/peak-memory statistics. Write-capable requests are
+  unsupported `other` classified errors; budget state is the
   zero-value unlimited posture used by local channels.
 - The local-channel lifecycles are intentionally different: Ollama keeps a
   resident daemon and retains models according to `[ollama].keep_alive`; MLX
   loads the model in a subprocess, generates once, and exits, releasing its
   process and Metal allocations instead of holding idle residency.
 - `decorator.go` defines three decorators. `WithProgress` narrates each Send as
-  a progress stage and is skipped for interactive sends (a spinner would fight
-  the child for the TTY). `WithMemoryGuard` checks the injected
-  `func() memguard.Level` for every non-interactive Send: Critical returns a
+  a progress stage. `WithMemoryGuard` checks the injected
+  `func() memguard.Level` for every Send: Critical returns a
   `mem-pressure` `ClassifiedError` without calling the adapter, while Warn and
-  Normal pass through; interactive handoffs always pass through.
-  `WithTimeout` gives non-interactive sends a deadline while leaving
-  interactive handoffs unbounded. `defaultChannels` applies the memory guard
+  Normal pass through. `WithTimeout` gives every Send a deadline.
+  `defaultChannels` applies the memory guard
   to every registered channel when `[memory] guard = true` (the default),
   between the outer progress decorator and any channel timeout. MLX uses a
   15-minute `WithTimeout`, matching Ollama's local-generation timeout default.
@@ -416,94 +320,74 @@ channel decorator, while the conductor queue safety gate remains active.
 ## Routing (internal/router, internal/signals, internal/config/routing.go)
 
 `routing.toml` (`~/.config/styx/`) parses into `config.Routing{Budget, Rules,
-Models, Brain, Ollama, Memory, Conductor, Watch, Tiers}`. Rules match on `verb` + required `signals`; **first match
-wins**. A rule is either `use = "channel:model"` with an ordered `fallback`
-chain, or a parallel rule (`parallel` + `synthesize_with`, used by `review`).
-No match defaults to `ollama:qwen2.5-coder:7b`. Rules may also carry an
-optional pass-through `effort` string; styx stores it without validating
-provider-specific values and the router copies it onto `Decision.Effort`.
-Bare channel tokens such as `codex` are valid and mean "let that CLI choose its
-current default model." `[models].refresh_interval_hours` controls the
-model-refresh staleness threshold and defaults to 24 hours. The seeded
-`default_routing.go` table de-pins Claude and Codex versions, with
-`research.critic` showing `effort = "high"` as the pass-through example. Every
-seeded Ollama primary and fallback target uses `qwen2.5-coder:7b`; the routing
-upgrade rewrites exact old seeded 14b target lines and, within single-line
-`fallback = [...]` arrays, elements exactly equal to the old 14b target (so a
-line already rewritten by another upgrade — e.g. the agy pin — still sheds its
-stale 14b fallback), preserving visibly customized values, and reports the
-shared `routing.v0.1.toml.bak` backup. Agy is
-deliberately different: its seeded rules pin `Gemini 3.1 Pro (High)` because
-the subscription CLI otherwise reuses the user's last interactive model choice.
+Models, Brain, Ollama, Memory, Conductor, Watch, Tiers}`. Most of that file is
+settings (budget caps, local models, conductor behavior). The rules, and the
+router that evaluates them, now have exactly one consumer: the PR title/body
+drafting in `ship` (`cmd/styx/pr_draft.go`). Which CLI a conductor dispatch
+goes to is the conductor's decision, steered by `guidance.md`, and never
+passes through the router.
 
-The `implement` verb routes autonomous plan application: codex is primary
-(well-scoped execution), claude is the fallback, and the `complex` signal
-(architecture/refactor/migrate/redesign/rewrite) keeps the work on claude.
-`config.UpgradeRoutingFile` injects these rules into pre-v0.3 configs
-(`EnsureImplementRules`) on next run, alongside the v0.2 gemini→agy rewrite.
+Rules match on `verb` + required `signals`; **first match wins**. A rule is
+`use = "channel:model"` with an ordered `fallback` chain. The older
+`parallel` + `synthesize_with` form (the removed `review` verb) is no longer
+supported: those keys are ignored on load and such a rule never matches. No
+match defaults to `ollama:qwen2.5-coder:7b`. Rules may also
+carry an optional pass-through `effort` string; styx stores it without
+validating provider-specific values and the router copies it onto
+`Decision.Effort`. Bare channel tokens such as `codex` are valid and mean "let
+that CLI choose its current default model." `[models].refresh_interval_hours`
+controls the model-refresh staleness threshold and defaults to 24 hours.
 
-The three ultraFerdDebug roles have dedicated rules: `debug.sweep` routes to
-`agy:Gemini 3.1 Pro (High)` with only `claude:sonnet` as fallback,
-`debug.review.codex` routes to Codex with high effort, and
-`debug.review.claude` routes to Claude Sonnet. `EnsureDebugRules` injects only
-missing rules into existing configs and preserves customized role targets.
-`EnsureAgyModelPin` upgrades unpinned `agy:default` routing targets while
-leaving explicit custom agy models alone; both first-run and `styx upgrade`
-surface whether that migration changed the routing file.
-
-The `dead-code` verb routes to `agy:Gemini 3.1 Pro (High)` with
-`claude:sonnet` then `codex` fallbacks. `EnsureDeadCodeRule` appends that rule
-to existing routing files only when absent, preserving a user's custom rule;
-the startup and explicit-upgrade paths report the injection separately.
-
-The `map-impact` verb uses the identical seeded agy pin and fallback chain.
-`EnsureMapImpactRule` appends it to existing routing files when missing while
-preserving any custom rule, and both startup and explicit upgrade report that
-migration separately.
-
-The `cross-repo` verb uses that same seeded agy pin and fallback chain.
-`EnsureCrossRepoRule` appends it to existing routing files when missing while
-preserving any custom rule; startup and `styx upgrade` report this migration
-separately.
-
-The `pr.title` and `pr.body` verbs seed a `complex` rule using Claude Sonnet
-with Codex fallback before the ordinary
-`mlx:mlx-community/Qwen2.5-Coder-7B-Instruct-4bit` rule with
-`ollama:qwen2.5-coder:7b` and then `claude:haiku` in its fallback chain.
+The seeded table (`default_routing.go`) carries four rules. `pr.title` and
+`pr.body` each seed a `complex` rule using Claude Sonnet with Codex fallback
+before the ordinary `mlx:mlx-community/Qwen2.5-Coder-7B-Instruct-4bit` rule
+with `ollama:qwen2.5-coder:7b` and then `claude:haiku` in its fallback chain.
 Complex goal language, deterministic risk flags, or diffs over 50 files /
-2,000 changed lines raise the drafting floor. Both seeded `grunt` rules use
-the same MLX primary with an Ollama 7B fallback. This is runtime-safe when MLX
-is absent: `sendWithFallback` advances on any `Send` error for grunt and
-re-resolves each hop against live budget and circuit state, while the PR
-microtask ladder advances to its lazily resolved Ollama fallback.
-`EnsurePRDraftRules` independently appends either missing rule group and
-preserves customized routes. `RewriteSeededMLXPrimaries` promotes only the
-four exact prior Ollama-primary seeded shapes, removes their obsolete burn-in
-comments, and leaves customized targets, fallback chains, signals, and spacing
-untouched. Bounded microtask callers use `Router.NextAvailableFallback` at the
+2,000 changed lines raise the drafting floor. This is runtime-safe when MLX is
+absent: the PR microtask ladder advances to its lazily resolved Ollama
+fallback. Bounded microtask callers use `Router.NextAvailableFallback` at the
 moment escalation is needed; it filters to the decision's capability-floor
 candidates and rechecks both caps and the circuit breaker, so
 validation-driven fallback cannot bypass routing safety.
 
+Routing files written by earlier versions carry rules for verbs styx no
+longer has (`research`, `debug`, `implement`, `grunt`, `dead-code`, ...).
+They still parse and are simply never matched; no migration removes them.
+
+`config.UpgradeRoutingFile` runs on startup (and on `styx upgrade`) and keeps
+existing files compatible with the current settings. Every step is idempotent
+and preserves visibly customized values:
+
+- `RewriteRoutingGeminiToAgy` — the v0.1 `gemini:*` → `agy:*` rewrite, with a
+  shared `routing.v0.1.toml.bak` backup.
+- `EnsureAgyModelPin` — upgrades unpinned `agy:default` targets to
+  `Gemini 3.1 Pro (High)` (the subscription CLI otherwise reuses the user's
+  last interactive model choice), leaving explicit custom agy models alone.
+- `RewriteSeededOllamaModel` — rewrites exact old seeded 14b target lines to
+  `qwen2.5-coder:7b`, and elements exactly equal to the old 14b target inside
+  single-line `fallback = [...]` arrays.
+- `EnsurePRDraftRules` — appends either missing PR rule group.
+- `RewriteSeededMLXPrimaries` — promotes only the exact prior Ollama-primary
+  seeded shapes to the MLX primary, leaving customized targets, fallback
+  chains, signals, and spacing untouched.
+- `EnsureFableTier`, `EnsureOllamaHost`, `EnsureConductorTaskCap`,
+  `EnsureConductorHost`, `EnsureWatchSection` — add settings keys introduced
+  after a file was written (described with their settings below).
+
 `signals.Extract` is a pure tagger: `lang:<x>` from the project record,
-`trivial` (≤50 chars), `complex` (architecture/refactor/migrate/redesign/
-rewrite keywords), and `debug` for debug-verb inputs containing panic/crash/
-stack/failing-test vocabulary. `styx route --explain` prints the full trace via
-`Router.Explain`.
+`clerical` for the `pr.title`/`pr.body` verbs, and `complex`
+(architecture/refactor/migrate/redesign/rewrite keywords). Its only caller is
+`prDraftSignals`.
 
 Budget/reliability degradation: if the chosen channel's `UsedPct` (max of
 5h/weekly message percentages) ≥ its `cap_pct`, or its failure circuit is open,
 the router walks the fallback chain and marks the Decision `Degraded`.
-Parallel rules apply the same check to each target. An unavailable slot takes
-the first available rule fallback whose channel is not already used by another
-slot; substitutions mark the Decision `Degraded` and name the slot and cause in
-`Reason`. If no non-colliding fallback is available, the configured target is
-kept, but the degraded reason makes that condition visible to review narration.
 Per-channel caps also carry optional `timeout_minutes` for non-interactive
 subprocess sends; unset claude/codex/agy timeouts default to 10 minutes in app
-wiring. `Brain` configures the planned local ollama routing brain and memory
-embedding model. `Ollama` configures chat/brain model residency with
-`host` and chat/brain model residency with `keep_alive` (default `"5m"` even
+wiring. `Brain` names the local ollama model used for the stall watcher,
+thread distillation, and local one-shot dispatches, plus the memory
+embedding model and the thread context threshold. `Ollama` configures the
+endpoint with `host` and local-model residency with `keep_alive` (default `"5m"` even
 when upgraded files have no `[ollama]` section), plus startup warming with
 `preload_models` (default `false`). `config.ResolveOllamaHost` is the single
 resolution path: a non-empty TOML `host` wins, then `OLLAMA_HOST` (a
@@ -514,7 +398,7 @@ passes the resolved endpoint and residency string into leaf packages rather
 than making them depend on config. `Conductor` configures the frontier-brain
 launcher and MCP toolbelt (`host`: claude | codex, default claude, selecting the interactive
 conductor CLI; `ship_gate`: handshake | tty | off, default handshake, controlling
-ship-risk confirmation for `dispatch(risk=ship)` and `pipeline_run auto|ship`;
+ship-risk confirmation for `dispatch(risk=ship)` and `pipeline_run ship`;
 `route_gate`: block | audit | off, default block, controlling the host-hook
 enforcement of dispatch-over-inline routing — see the `styx hook` section below; and
 `max_background_tasks`, the concurrent background-dispatch cap for the task
@@ -524,7 +408,7 @@ already-customized `max_background_tasks` at any value, and appends a whole
 `[conductor]` section when none exists). `config.EnsureConductorHost` likewise
 injects `host = "claude"` into existing configs on upgrade, while preserving
 any configured host;
-`Tiers` maps brain tier names to claude CLI model aliases; `fable` maps to `fable`
+`Tiers` maps the tier names the conductor uses to claude CLI model aliases; `fable` maps to `fable`
 again (the top tier, callable since mid-2026 after the 2026-06-12 suspension —
 `config.EnsureFableTier` migrates suspension-era configs that still pin the seeded
 `fable = "opus"`, leaving user-customized mappings alone).
@@ -547,11 +431,11 @@ only when no `[watch]` section exists yet, leaving any existing section
 (hand-curated channel/model → tier map, biased toward inclusion — an unknown
 cloud channel is treated as sonnet-class so it's never wrongly excluded), and
 `Floor(sigs []string)`, which looks up each signal in a `signalFloor` map kept
-beside the signal definitions (currently `complex`, `deep`, and `debug` → `TierSonnet`)
+beside the signal definitions (currently `complex` → `TierSonnet`)
 and returns the highest tier any signal requires (`TierLocal` = no floor).
 `Router.Route` computes `floor := signals.Floor(req.Signals)` and restricts
 fallback-chain degradation to floor-clearing candidates only — a request with
-a `complex`/`deep` signal will never degrade down to an ollama/local target,
+a `complex` signal will never degrade down to an ollama/local target,
 even under budget pressure. `Decision` carries three additive v2 fields:
 `Floor` (the tier keyword string), `TierPlan{Acceptable, Chosen, EscalateTo}`
 (the floor-clearing candidates, the one actually chosen within budget, and the
@@ -560,57 +444,51 @@ and `BlockedByBudget` — set true, with `Decision` still populated with its
 best-effort chosen channel, when every floor-clearing target is over budget or
 circuit-open. This replaces the old silent-return-first-degraded-target
 behavior on chain exhaustion with a loud refusal signal a caller can check
-before dispatching. `Router.Explain` prints `floor: <tier>` (when not
-`local`) and a `blocked: ...` line when `BlockedByBudget`.
+before dispatching.
 
 ## Guidance (internal/guidance)
 
-Data-driven routing guidance replacing the v0.2 brain's compiled-in preamble.
-A global guidance file is seeded at `~/.config/styx/guidance.md` on first call
-to `Load()` and is user-editable. User edits are never overwritten, but a file
-whose content exactly matches a previous seed version (the retained `seedV1`
-through `seedV7` constants — `seedV3` is the pre-async-dispatch seed, shipped
-2026-07-07, kept verbatim from the live `Seed` at the moment background
-dispatch/collect/rate_dispatch were added; `seedV4` is the pre-route-gate seed,
-kept verbatim from before the "## Gated tools" section; `seedV5` is the
-route-gate-era seed, kept verbatim from before the learning-loop nudges;
-`seedV6` is the learning-loop seed from before blocking collect and loud
-completion notices; and `seedV7` is the pre-ship-pathway seed from before
-the "## Shipping commits / PRs" section and the `pipeline_run ship` token
-line in "## Ship policy")
-is recognized as unmodified and transparently upgraded to the current `Seed`
-on load. `Load(projectPath string)` returns the global guidance with an
-optional per-repo override appended from `<repo>/styx/guidance.md` if it
-exists. The `Seed` constant contains the default shipped guidance: a
-dispatch-by-default rule (substantive work — implementation, research,
-review, large summarization — goes through `dispatch`/`pipeline_run` rather
-than the host's built-in Agent/Task subagents, which burn the interactive
-session's Claude quota invisibly to styx's budget ledger; built-ins are
-reserved for work too small to brief), a gated-tools section (WebSearch,
-WebFetch, Task subagents, and external-fetch Bash/MCP tools are blocked by
-route-gate design, not a bug — redirect to dispatch/pipeline_run), a
-research-task mapping (`pipeline_run research` for brief-producing research,
-`dispatch cli=claude` for repo-focused investigation, agy when very large),
-channel best purposes (codex as primary implementer for well-scoped work,
-claude for ambiguous/architectural/refactor work, agy for large-file explains,
-ollama for trivial one-shots), model tier guidance, a background dispatch
-section (fire independent multi-minute work with `background: true` for an
-immediate `task_id` and keep working; never set timers or poll; either dispatch
+The text that tells the conductor which channel suits which work. A global
+guidance file is seeded at `~/.config/styx/guidance.md` on first call to
+`Load()` and is user-editable. User edits are never overwritten, but a file
+that is byte-for-byte a previously shipped seed is recognized as unmodified
+and replaced with the current `Seed` on load. Recognition is by hash:
+`retiredSeedSums` holds the SHA-256 of each of the eight seeds shipped before
+the current one (v1 through v8), and `isRetiredSeed` checks a file against it.
+The old seed texts themselves are no longer compiled in; the last one is kept
+as `testdata/seed_v8.md` so the upgrade path is tested against real shipped
+bytes. When `Seed` changes, the hash of the seed being retired is appended.
+
+`Load(projectPath string)` returns the global guidance with an optional
+per-repo override appended from `<repo>/styx/guidance.md` if it exists. The
+`Seed` constant contains the default shipped guidance: a dispatch-by-default
+rule (substantive work — implementation, research, review, large
+summarization — goes through `dispatch` rather than the host's built-in
+Agent/Task subagents, which burn the interactive session's Claude quota
+invisibly to styx's budget ledger; built-ins are reserved for work too small
+to brief), a gated-tools section (WebSearch, WebFetch, Task subagents, and
+external-fetch Bash/MCP tools are blocked by route-gate design, not a bug —
+redirect to dispatch), a research-task mapping (`dispatch cli=agy` or
+`cli=codex` for web-flavored or multi-source research with a written brief,
+`dispatch cli=claude` for repo-focused investigation), channel best purposes
+(codex as primary implementer for well-scoped work, claude for
+ambiguous/architectural/refactor work, agy for large-file explains, ollama
+for trivial one-shots), model tier guidance, a background dispatch section
+(fire independent multi-minute work with `background: true` for an immediate
+`task_id` and keep working; never set timers or poll; either dispatch
 synchronously when the next step needs the result or call `collect` with
-`wait:true` and optional `task_id`/`timeout_s` for a blocking read that streams
-heartbeats; heed the distinct `background_done: "DONE: ... — call collect"`
-notice on later tool results; same-thread/same-project edit-risk tasks queue
-rather than parallelize; `risk=ship` never backgrounds; orphaned tasks are reported if the
-mcp session ends), a rating-outcomes section (call
-`rate_dispatch` with a thread/task id and one-line note on notably good or bad
-outcomes, feeding styx's learning loop), working style conventions (plan
-before dispatch, reuse threads, consult memory, check budget, and — new in
-the learning-loop task — two explicit save nudges: memory_save an explicit
-durable statement of the user's ("remember I prefer X") as kind=user-
-preference immediately, no digest needed; and memory_save a 2-line what-
-worked/what-didn't retrospective as kind=retrospective at natural session
-endpoints, which is digest fuel for `styx learn` and is never injected into
-guidance directly), and ship policy (confirmation token handoff).
+`wait:true` and optional `task_id`/`timeout_s` for a blocking read that
+streams heartbeats; heed the distinct `background_done: "DONE: ... — call
+collect"` notice on later tool results; same-thread/same-project edit-risk
+tasks queue rather than parallelize; `risk=ship` never backgrounds; orphaned
+tasks are reported if the mcp session ends), working style conventions (plan
+before dispatch, reuse threads, consult memory, check budget, `memory_save`
+an explicit durable statement of the user's as kind=user-preference or a
+channel lesson as kind=routing-preference — both are folded into guidance at
+the next launch — and a 2-line what-worked/what-didn't note as
+kind=retrospective at natural session endpoints, which later sessions can
+recall), and ship policy (`pipeline_run ship` and the confirmation token
+handoff).
 
 ## Model Sync (internal/modelsync)
 
@@ -630,8 +508,8 @@ migration, cache writes, and global routing-correction memories; each
 discoverer is isolated with a short timeout so one failed channel only logs a
 warning and the rest of the refresh continues. `styx doctor` runs this refresh
 on every invocation and prints the applied routing de-pins as status output;
-`loadApp()` runs it only when the cache is stale, covering verbs, one-shot
-turns, and the REPL, and re-reads routing only when a migration actually
+`loadApp()` runs it only when the cache is stale, covering every app verb,
+and re-reads routing only when a migration actually
 rewrote the file. Both call sites pass a lazy `correctionStoreOpener` so each
 de-pin is recorded as a `routing-preference` memory in the global store; the
 store and ollama embedder are opened only on the stale/refresh path, keeping the
@@ -642,87 +520,12 @@ where codex maps it to `model_reasoning_effort` and claude maps it to
 ignores routed model ids and ollama uses explicit local model names that doctor
 validates, so neither participates in auto-discovery.
 
-## Brain (internal/brain)
-
-The REPL brain emits schema-constrained `Action` JSON from a small, fast,
-non-reasoning local ollama instruct model (default `qwen2.5-coder:7b`; reasoning
-models such as qwen3 are deliberately avoided — they add many seconds per turn).
-`BuildPrompt`'s preamble is an example-led routing spec tuned for a small local model: it
-defines each action, draws the high-confusion boundaries explicitly (pipeline
-verbs are reserved for the five exact styx operations and never general code
-work; well-scoped implementation from a clear plan/spec is `dispatch:codex` (codex is the primary implementer), while ambiguous/architectural/refactor work, debugging with repo context, plan/design critique, and "explain what X does" are `dispatch:claude`; `research` is for answers that
-live *outside* the repo; `review` is the current diff/changes vs a PR/design;
-`debug` is reserved for a repository-wide cited diagnosis and is forced to
-read risk;
-status questions are `reply`; "remember/note" facts are `remember`, not an
-acknowledging `reply`; size routes large-file explains to `agy`), and carries
-~40 few-shot examples (including codex-implementation, reply/review/intel/auto/debug, handoff, and `parallel_dispatch` anchors) that empirically
-matter more than prose rules for steering a 3B. This preamble previously scored **96% on `TestRoutingAccuracy`** (up from 84.8%) on the original 99-utterance set under the prior code-work->claude policy. Adopting codex-as-implementer (2026-06-15) reworked the preamble/cards AND the labelled set: `testdata/brain/utterances.json` was expanded to **190 utterances** (well-scoped implementation fixtures relabelled to `codex`, plus new fixtures for how the user actually prompts -- exa/websearch/deep `research`, superpowers handoff-vs-plan -- and previously-untested `escalate` and internal-vs-external "find out" boundaries). On the expanded set the pre-rework prompt scored 80% (it routes the new/relabelled `codex` cases to claude by the old policy); the reworked-but-untuned preamble scored 83.7% (159/190). Re-tuning it with **few-shot example anchors only** (no model/dataset/code/label change, no new prose rules) brought the shipped preamble to **91% (173/190) on `TestRoutingAccuracy`**, stable across two runs with an identical 17-miss set. The re-tune was driven by the byte-faithful promptfoo harness in `eval/promptfoo/` (see its `README.md`/`RESULTS.md`), which reproduces the Go gate's request shape and match logic exactly and predicted the gate's miss set byte-for-byte -- but the Go test stays canonical. Residual misses are dominated by the codex/claude implementation frontier and a handful of documented-hard/contentious cases (the `cosine()` structured-output limit, the 2 `escalate` exemplars, compound terminal-intent, and label disputes); the 3B has a hard "example budget" where anchoring one bucket destabilizes another, so further accuracy needs a bigger brain or more fixtures, not more rules. Acting on that, the default brain was upgraded `llama3.2:3b` → `qwen2.5-coder:7b` (2026-06-16) and the set extended to **192** (adding 2 explicit-`ship` fixtures; 8 now carry a `want_risk` label). On the 7b, the shipped preamble (`v15`) scores **routing 178/192 (93%), risk-emission 6/8 (75%), folded gate 176/192 (92%)** on `TestRoutingAccuracy`, reproduced byte-for-byte by the promptfoo harness; adding the per-dispatch risk prose was routing-neutral (the no-risk `v14` baseline scored 177/192) while lifting risk emission from 2/8 to 6/8. Residual misses are the codex/claude implementation frontier, pipeline-`review`/`research` keyword leakage, and a few `reply`-vs-`claude` label disputes (is-this-sound / blast-radius); the 2 risk misses are `read`-class "explain … end to end" cases where the model omits `risk` and falls back to the safe `edit` default.
-Task-level actions are structural decisions: direct reply, single or parallel
-agent dispatch, pipeline invocation, interactive handoff, memory write, or
-confidence escalation. Each dispatch carries two optional cross-repo fields:
-`Project string` (json `project,omitempty`) names the primary repo the agent
-should work in (empty = current focus repo), and `ExtraRoots []string` (json
-`extra_roots,omitempty`) lists additional repo roots to attach (consumed by
-the REPL's per-dispatch routing). Both are included in `ActionSchema` as
-optional dispatch-item properties; `required` stays `["thread","message"]`.
-Each dispatch also carries an optional coarse `RiskLevel`
-(`read` | `edit` | `ship`) the brain proposes and the REPL enforces:
-`Action.EffectiveRisk` takes the max across dispatches and forces the `auto`
-pipeline to `ship`; the REPL confirms with the user before any `ship` action and
-drops claude's pre-granted write permission for a `read` dispatch. Risk rides
-**per-dispatch** in `ActionSchema` — a top-level risk scalar makes the model drop
-the required `dispatches` array (routing collapsed to 51% in `llama3.2:3b` testing), so the
-model-facing schema exposes risk only on dispatch items, taught via a few `read`/
-`ship` few-shot anchors (`edit` is the omitted default); the top-level
-`Action.Risk` exists but is code-derived (e.g. `auto` → ship), never model-set.
-`Action.Valid` performs local structural validation (including the risk enum
-and the `claude|codex|agy|ollama|mlx` dispatch whitelist) before the REPL
-trusts a model response; `ActionSchema` is sent to ollama as the
-structured-output format. Ollama and MLX brain dispatches run through the
-REPL's synchronous one-shot channel branches; MLX defaults to the adapter's
-Qwen 7B model rather than entering the persistent-agent manager. `chat()` sends the construction-time
-`[ollama].keep_alive` value on every brain call and
-sets `options.num_ctx` to `(len(system)+len(user))/4 + 2048` whenever that
-estimate plus 1024 headroom would exceed ollama's 4096-token default — the
-~40-exemplar preamble routinely sits near/over that default (measured ~3.3k
-tokens for a minimal turn in `TestBrainPromptFitsDefaultContextOrSetsNumCtx`).
-Capability cards describe claude, codex, agy, and
-ollama on every brain turn; `styx doctor` uses the same cards as drift probes
-for expected CLI flags and resume support. Drift probing checks each card's
-`ExpectedFlags` against the CLI's `--help`; a non-dashed entry (e.g. `exec`) is
-treated as a subcommand, so doctor also runs `<bin> <sub> --help` and searches
-the union — this is how `codex exec --json` verifies even though `--json` never
-appears in top-level `codex --help`. Cards without subcommand entries (claude,
-agy) trigger no extra help invocation. `BuildPrompt` combines those cards
-with the current user utterance, rolling summary, recent turns, live-thread
-status, and memory hits; it also injects a project registry — `Turn.BoundProjects`
-and `Turn.KnownProjects` (pre-rendered one-liners) are emitted as "Bound projects:" /
-"Known projects:" blocks in the user prompt (after memory hits, before the utterance)
-so the model can map repo names the user mentions onto the `project`/`extra_roots`
-dispatch fields. The brain package stays free of `internal/config`/`internal/project`:
-`cmd/styx/repl.go` renders the registry one-liners via `renderProject`,
-`renderBoundProjects`, and `renderKnownProjects` and passes them in as plain `[]string`.
-The installed Codex CLI exposes `exec`, `--model`,
-`--add-dir`, and `resume`; styx v1 still presents codex to the brain as a
-headless `codex exec` dispatch target rather than an interactive handoff target.
-`Ollama.Decide` posts the prompt to `/api/chat` with `ActionSchema` as the
-structured-output format and `think: false` (routing is schema-constrained
-classification, not a reasoning task; reasoning-model thinking — qwen3, r1 —
-adds many seconds per turn, blowing the sub-second target and the request
-timeout, and bleeds into the structured output, mis-slotting fields). It
-retries once on invalid JSON/action output, and returns `ErrNeedUser` when
-local routing cannot produce a decision. Low
-confidence or explicit `escalate` actions can route the same prompt through
-`ClaudeEscalator` on the haiku tier; escalation failures fall back to the local
-valid action so the REPL can keep moving.
-
 ## Agent threads (internal/agent)
 
-Agent threads are the durable conversation layer for the planned REPL
-orchestrator. Adapters encode how styx invokes each CLI. Claude runs in
+Agent threads are the durable conversation layer behind the conductor's
+`dispatch`. Adapters encode how styx invokes each CLI. Claude runs in
 headless `stream-json` mode with native session resume (`--resume`), verbose
-JSON output, and pre-granted permissions matching the existing execute path.
+JSON output, and pre-granted permissions.
 `ClaudeAdapter.ContextWindow()` defaults to the real 1M-token window that
 Opus/Sonnet/Fable run on the API and Max plans, honoring Claude Code's own
 `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` opt-out (200k when set); the adapter's
@@ -809,7 +612,7 @@ tasks, so two different-thread dispatches on one project can run at once).
 `Thread.mu` guards its own mutable fields (every
 read/write outside construction takes it, including a `MarshalJSON` override
 so `ThreadStore.Save` never reads a torn thread) and `ThreadStore.mu` guards
-the `Threads` map structure (`Get`, `Save`, `StatusLines`, `Handoff`).
+the `Threads` map structure (`Get`, `Save`, `StatusLines`).
 `ThreadStore.Save` holds `ts.mu` across its entire body — the marshal, the
 `os.WriteFile` to its fixed `path+".tmp"`, and the `os.Rename` — so that
 concurrent background-dispatch `Save` calls on one project's store serialize
@@ -820,11 +623,11 @@ it; the file write in `Save` is a local, millisecond-scale operation, not a
 subprocess call, so holding `ts.mu` across it does not violate that rule.
 
 `Manager` owns a project's thread lifecycle. `DispatchSpec` carries an
-`ExtraRoots []string` field (absolute repo roots for cross-repo dispatch);
+`ExtraRoots []string` field (absolute repo roots for multi-repo dispatch);
 `Manager.Dispatch` renders them via `addDirArgs` into `--add-dir <root>` pairs,
 merges them once into the `extra` slice, and passes that same merged slice at
 both the first-attempt and crash-recovery `run.Send` sites. `CodexAdapter.
-BuildArgs` places the merged `--add-dir` flags (and any brain-supplied extras)
+BuildArgs` places the merged `--add-dir` flags (and any caller-supplied extras)
 after `exec [resume <id>] --json [--sandbox workspace-write]` and before the
 message — the same arg-order rule as the channel layer (the installed Codex CLI
 exposes `exec`, `resume`, `--json`, `--sandbox`, `--model`, and `--add-dir`).
@@ -833,14 +636,14 @@ creates the thread on first use, seeds fresh/restarted sessions with a project
 role line or last distillation, runs the turn, records real token usage and the
 routed model to the budget log under verb `thread`, maintains rolling summaries
 for plain adapters, and saves the thread store. Budget-record failures are sent
-to the nil-safe `Manager.Logf` hook; the REPL and conductor wire it to their
+to the nil-safe `Manager.Logf` hook; the conductor wires it to its
 status logger, while callers that omit it retain best-effort behavior.
 `Manager.Board *activity.Board`
 (nil ok) is threaded into the per-dispatch `Runner` as `Board: m.Board, Label:
 BoardLabel(m.ProjectID, name)` so every turn's events land on the shared
 liveness board regardless of whether the caller passed an `onEvent` callback.
 `BoardLabel(projectID, thread)` (exported) namespaces the board key as
-`"<projectID>/<thread>"` so the single board a conductor server or REPL session
+`"<projectID>/<thread>"` so the single board a conductor server
 shares across every bound project never cross-attributes two projects' like-named
 threads (e.g. both running a `codex` task); renderers strip the `"<projectID>/"`
 prefix for display (`activity.Render`). `Dispatch` stamps `start :=
@@ -855,9 +658,7 @@ the last distillation as the handoff seed. When a resume-capable thread crosses 
 configured context threshold, the manager asks the live session for a structured
 handoff using the distill model, writes that distillation to memory when an
 embedder/store are configured, clears the session ID, and starts the next turn
-fresh. `StatusLines` renders compact thread state for the brain and `/status`.
-`Handoff` opens an interactive Claude session for an existing Claude thread and
-then best-effort ingests a summary back into thread state and memory.
+fresh. `StatusLines` renders compact thread state for `thread_status`.
 
 ## Budget (internal/budget)
 
@@ -883,53 +684,32 @@ timeout/killed/rate_limit/server/other via `healthKind`), and
 window cutoff. `RetryAfter(channel)` estimates seconds until a channel regains
 capacity: an active cooldown's remaining seconds first, else (via `windowRetry`)
 the time until the oldest in-window message ages out under a *hit* message cap,
-else 0 (unknown / no limit). Both are consumed by the MCP brain's
-`channel_health` / `retry_after` tools.
+else 0 (unknown / no limit). `ChannelHealth` backs the `channel_health` MCP
+tool.
 
 `Event` carries two attribution fields added in v0.4: `Project` (the resolved
 stable project ID, "" if none) and `RunID` (a per-session/per-verb correlation
-string, "" if none). Run-ids are minted via `pipeline.NewRunID` — once per REPL
-session (`repl-<name>`), once per `sendWithFallback` invocation (keyed by verb),
-and the auto pipeline reuses its own `State.RunID` for the review stage. Every
-budget `Record` call site now tags its event, making `project`/`run_id` the seam
-the planned self-improvement tooling reads back to attribute usage. Both columns
+string, "" if none). Run-ids are minted via `pipeline.NewRunID` — once per
+conductor project binding (`conductor-<name>`) and once per registry task
+(`task-<id>-<cli>`); `ship` tags PR drafting with its run record's id. Both columns
 are added via idempotent `ALTER TABLE` on open, so existing `usage.db` files are
 migrated transparently on first access.
 
 The other multi-terminal state surfaces were already hardened before the budget
 WAL change: `projects.toml` is written via `config.SaveProjects` tmp+rename,
-the model cache is written via `modelsync.Cache.Save` tmp+rename, and
-same-repo pipeline runs are serialized by `internal/pipeline/lock.go`.
+and the model cache is written via `modelsync.Cache.Save` tmp+rename.
 
-`internal/budget/outcome.go` adds a second append-only table, `outcomes`, in
-the same `usage.db` — the learning substrate shared with the planned
-self-improvement digest (`styx learn`, B1 async-dispatch spec). Its schema
-(`id`, `ts`, `project`, `thread`, `task_id`, `cli`, `model`, `signals`,
-`risk`, `duration_s`, `tokens_in`, `tokens_out`, `error_kind`, `background`,
-`rating`, `note`) records one dispatch-completion row per call, independent
-of the token-counting `usage` table. `RecordOutcome(ctx, Outcome)` appends a
-row. The debug, dead-code, map-impact, and cross-repo command pipelines append
-exactly one row after their inputs resolve, including routing blocks, missing
-channels, send failures, safety aborts, and report-write failures. Their
-failure rows carry the classified error kind and use a non-cancelable derivative
-of the run context so a killed or timed-out run can still reach the ledger.
-Tracker-write errors at command send/outcome sites are narrated and remain
-non-fatal. `RateOutcome(ctx, ref, ok, note)` is the single sanctioned mutation: it
-stamps `rating`/`note` onto the most-recent row whose `thread` or `task_id`
-matches `ref` (`ORDER BY id DESC LIMIT 1`), erroring loudly on no match —
-callers rate by handle, not by row id, and get last-dispatch semantics for
-free. `OutcomesSince(ctx, since)` reads rows with `ts >= since.Unix()` newest
-first (`time.Time{}` returns the full table, since its zero-value Unix
-timestamp is far in the past). The `outcomesSchema` DDL runs idempotently in
-`New`, right after the existing `usage`/`cooldown` schema exec and before the
-v0.3/v0.4 `ALTER TABLE` migrations — additive, so it never touches existing
-`usage.db` files' prior tables.
+Older `usage.db` files may still carry an `outcomes` table from the removed
+dispatch-outcome ledger (`styx learn`, `rate_dispatch`). Nothing creates,
+reads, or writes it any more; it is left in place rather than dropped.
 
 ## Projects & paths (internal/project, internal/config/projects.go, internal/paths)
 
-`project.Current()` walks up to the git root and auto-registers unknown repos
-into `~/.config/styx/projects.toml` (stable `id`, slugged name, sniffed
-language, default `styx/research` + `styx/debug` + `styx/plans` dirs).
+`project.CurrentFrom(dir)` walks up to the git root and auto-registers unknown
+repos into `~/.config/styx/projects.toml` (stable `id`, slugged name, sniffed
+language). Older files may carry `research_dir`/`debug_dir`/`plans_dir`/
+`default_verbs` keys from removed pipelines; they are ignored on load and
+dropped the next time the registry is saved.
 `config.Project.ID` is
 a stable 12-hex-character hash of the absolute project path, produced by
 `config.ProjectID(path)`. `LoadProjects` backfills missing IDs for legacy
@@ -942,20 +722,20 @@ down from `root` (default `~`) to a bounded depth (default 4), pruning
 it finds a git root, it registers that repo and does not descend into it, so
 nested or vendored repos are not accidentally imported.
 
-`paths` resolves XDG-style locations: ConfigDir, StateDir, CacheDir, LogDir,
-RoutingPath, ProjectsPath, UsageDBPath, MemoryDir, AuditDir, and ThreadsDir. All
-file writes in config/brief/intel use atomic tmp+rename.
+`paths` resolves XDG-style locations: ConfigDir, StateDir, RoutingPath,
+GuidancePath, ProjectsPath, ModelsCachePath, UsageDBPath, MemoryDir,
+ThreadsDir, and TasksDir. Config and state writes use atomic tmp+rename.
 
 `config.MigrateProjectState` is an idempotent startup and `doctor` migration
-that renames legacy name-keyed memory DBs, audit dirs, intel dirs, and thread
-files to stable ID-keyed paths. It only renames when the old path exists and the
+that renames legacy name-keyed memory DBs and thread files to stable
+ID-keyed paths. It only renames when the old path exists and the
 new path does not; if both exist, it leaves the legacy copy in place and warns
 rather than deleting user data.
 
 ## Target resolution (internal/target)
 
-`target.Resolve(Spec{Alias, Dir, Cwd})` is the single seam every verb and the
-REPL use to turn a `--project alias` / `--dir path` / cwd into a `Project`.
+`target.Resolve(Spec{Alias, Dir, Cwd})` is the single seam every verb and
+MCP tool uses to turn a `--project alias` / `--dir path` / cwd into a `Project`.
 Precedence is Alias -> Dir -> Cwd; alias resolution is exact-name -> unique
 prefix -> existing-path -> error listing candidates. The existing-path step is
 existence-gated: only an alias that resolves to a real on-disk path (a directory
@@ -967,20 +747,6 @@ silently falls back to the cwd when an explicit target was given and failed.
 `cmd/styx` wraps
 it as `resolveGlobalTarget(arg)`, combining a verb's positional target with the
 global flags.
-
-## Intel (internal/intel)
-
-Builds a per-project codebase index (`~/.config/styx/state/intel/<id>/
-index.json`, schema-versioned): file tree, module map + purposes, conventions,
-key symbols, recent commits, TODOs, external deps. Module summaries and key
-symbols come from agy calls with per-call timeouts. Staleness: >5 commits or
->7 days triggers auto-refresh in plan/build flows. `Staleness(proj, idx)`
-reports staleness for an already-loaded index without re-reading from disk
-(same age-then-commits rule); `IsStale(proj)` wraps it for callers that only
-have a project, loading the index first. `render.go` renders the
-index to markdown and writes `<project>/.claude/context.md` (or
-`context.styx.md` + `@import` when a user-authored context.md exists) so
-Claude Code auto-loads project context.
 
 ## Graph (`internal/graph/`)
 
@@ -996,8 +762,7 @@ with `STYX_GRAPHIFY=off`. No routing.toml surface.
   `build.lock` (O_EXCL; expired after BuildTimeout=10m and reclaimed).
 - **Staleness:** HEAD-exact — stale iff meta or artifact missing, or current
   git HEAD != recorded head. No age/commit-count tolerance: `graphify update .`
-  is an incremental SHA256-cached pass, so rebuilds are cheap (unlike intel's
-  LLM-priced builds). Empty-ID projects (unregistered plain dirs) are never
+  is an incremental SHA256-cached pass, so rebuilds are cheap. Empty-ID projects (unregistered plain dirs) are never
   stale.
 - **Build:** `graphify update .` in the repo, ctx-bounded, output to
   build.log; this command bootstraps the initial build via pure AST parsing
@@ -1017,37 +782,27 @@ with `STYX_GRAPHIFY=off`. No routing.toml surface.
 Long-term memory is stored in SQLite databases under
 `~/.config/styx/state/memory/`: `<id>.db` for per-project memory and
 `global.db` for shared cross-project memory. Each store has a `memory` table of
-typed items (`decision`, `todo`, `distillation`, `brief`, `fact`,
-`routing-preference`, `user-preference`, or `retrospective`) with source
+typed items (`decision`, `todo`, `distillation`, `fact`,
+`routing-preference`, `user-preference`, or `retrospective`; older stores may
+hold `brief` rows written by the removed research pipeline) with source
 metadata, provenance columns (`project`, `scope`, `confidence`, `last_used_at`),
-creation time, a `consumed_at` timestamp, and a float32 embedding packed as a
-little-endian blob. `user-preference` captures how the user likes to work
-(fed by `styx learn`); `retrospective` holds raw session notes that are
-digest fuel only — never injected into recall or prompts, they exist purely
-for a later summarization pass to consume. Old memory DBs are migrated
-additively on open (including `consumed_at`, which defaults to `0` — zero
-value = unconsumed — so pre-existing rows on upgrade read as never-consumed);
-unset confidence defaults to `1`, while one-off routing preferences enter at
+creation time, and a float32 embedding packed as a little-endian blob.
+`routing-preference` and `user-preference` items are what the conductor
+saves with `memory_save` and what the launcher folds into guidance;
+`retrospective` holds end-of-session notes that are recallable but never
+injected. Old memory DBs are migrated additively on open (the schema keeps an
+unused `consumed_at` column from the removed digest so existing files need no
+rewrite); unset confidence defaults to `1`, while one-off routing preferences enter at
 lower confidence and may carry a scope hint such as `reviews`. The store API
 supports open, close, insert, and newest-first full scans (`Add`, `All`), plus
-learning-loop methods: `TopByKind(kind, k)` ranks same-kind items by the
-recall decay curve with similarity fixed at 1 (`confidence * 0.5^(age/90d)`),
-so the top preferences are the newest, most confident ones and drift resolves
-itself; `UnconsumedByKind(kind)` returns items with a zero `ConsumedAt`,
-oldest first, for a digest to work through in order; `MarkConsumed(ids)`
-stamps `consumed_at` on a batch (empty slice is a no-op); `Delete(id)` and
-`UpdateEvidence(id, text)` both error loudly on an unknown id (Delete backs
-`styx learn --forget`'s honesty; UpdateEvidence is the digest's dedupe path —
-a re-learned memory gets fresher text and `created_at` instead of a duplicate
-row); `MostSimilar(kind, vec)` returns the same-kind item with the highest
-cosine similarity (zero `Item`, similarity `0` when the store holds no items
-of that kind) — the seam a caller uses to decide "update existing evidence"
-vs. "add a new memory" before writing. `Recall` embeds a query and ranks
+`TopByKind(kind, k)`, which ranks same-kind items by the recall decay curve
+with similarity fixed at 1 (`confidence * 0.5^(age/90d)`), so the top
+preferences are the newest, most confident ones, and `Delete(id)`, which
+errors loudly on an unknown id (it backs `styx prefs forget`). `Recall` embeds a query and ranks
 items across one or more stores by brute-force cosine similarity weighted by
 confidence and recency (`confidence * 0.5^(age/90d)`), so stale or
-low-confidence corrections fade at personal scale. In a multi-project REPL
-session, recall spans every bound repo's store plus the global store, giving
-cross-repo recall without an explicit scope hint. `Embedder` abstracts text to
+low-confidence corrections fade at personal scale. The `recall` tool searches
+the project's store plus the global store. `Embedder` abstracts text to
 float32 vectors; the production `OllamaEmbedder` posts to `/api/embed` with a
 30s HTTP client timeout and caller-provided context, carrying
 `keep_alive: "30m"` on every request so the embed model isn't evicted between
@@ -1055,446 +810,36 @@ calls. This is intentionally independent of `[ollama].keep_alive`: the
 `nomic-embed-text` model is about 274 MB and keeping it resident protects
 recall latency without the multi-GB pressure of chat models. Every `Embed`
 call site embeds a single text per user action (recall
-query, `memory_save`, distillation, brief indexing, routing-preference
-correction, session-end summary) — no call site batches, so `EmbedBatch` stays
-unimplemented pending bulk-embedding intel indexing.
+query, `memory_save`, distillation, model-sync correction) — no call site
+batches, so there is no `EmbedBatch`.
 
-## Learning (internal/learn)
+## Ship (cmd/styx/ship.go, cmd/styx/pr_draft.go, internal/execute, internal/prdraft, internal/pipeline)
 
-**Application**: launch-time guidance injection (`cmd/styx/launch.go`,
-documented under "Launcher" below) is the entire application mechanism for
-what this package writes. No other code path reads `routing-preference` or
-`user-preference` memories — the digest below and `styx learn` only produce
-and manage them; the conductor's system prompt is where they take effect,
-folded in as two sections (`## Routing preferences (learned)` and `##
-User preferences (learned)`) each time the conductor launches.
+`styx ship` and the conductor's `pipeline_run ship` publish the current
+branch's committed work. `runShip` parses flags (`--base`, `--no-pr`,
+`--no-push`, free-form goal), resolves the project, runs `shipPreflight`
+(clean tree, a branch that is not the base, commits ahead of it), drafts the
+PR unless a skip flag makes the path model-free, and hands off to
+`execute.Ship`.
 
-Deterministic scorecard aggregation layer over dispatch outcomes — no LLM
-involvement, read-only on routing.toml and code. `Scorecard` groups
-`budget.Outcome` rows (seeded by real dispatch history) into `Cell` structs
-(one per cli × signal pair), computing tallies (attempts, clean rate), medians
-(duration, tokens), and rating counts. A row with N signals contributes to N
-cells; a row with no signals lands in a `"(none)"` cell. Clean = no
-classified error *and* not rated bad. The scorecard is the mechanical evidence
-ground truth for digest citations (`scorecard:<cli>/<signal>`) and feeds both
-the learning digest (Task 5-6: ollama-backed summarization of scorecard +
-retrospectives into preference memories) and styx learn --scorecard human
-inspection.
-
-**Digest client** (`internal/learn/digest.go`): The `Digester` type wraps a
-local ollama `/api/chat` endpoint and uses structured output to propose
-candidate memories from a scorecard, unconsumed retrospectives, and rating
-notes. Its chat shape (`Model`, `Stream`, `Think`, `Format`, `KeepAlive`,
-`Options`, `Messages`) closely mirrors `internal/brain`'s shape to leverage
-the same ollama tuning (configured `[ollama].keep_alive`, dynamic `num_ctx`
-sizing based on system + user prompt length, temperature 0 for deterministic classification)
-and the same local brain model (default `qwen2.5-coder:7b`). Unlike the brain
-which is REPL-coupled and ships with the conductor, the digest client is
-fully self-contained and invoked on demand by `styx learn` without requiring
-a REPL or brain session. `Propose(ctx, scorecard, retros, ratingNotes)` fails
-loudly when ollama is unreachable — never returns empty silently; any upstream
-failure is surfaced wrapped with context.
-
-**Candidate schema**: `Candidate{Kind, Text, Confidence, Evidence}`. `Kind`
-is an enum (`routing-preference` or `user-preference`); `Text` is a standalone
-plain sentence for injection into future guidance; `Confidence` is a float in
-(0,1] indicating certainty; `Evidence` is exactly one citation — either
-`scorecard:<cli>/<signal>` naming a real scorecard cell or `retro:<id>` naming
-a gathered retrospective id shown to the model. The schema enforces these
-constraints at the ollama structured-output layer.
-
-**Evidence guard** (`FilterByEvidence`): Mechanical hallucination filter that
-rejects candidates before any write, dropping those with:
-- kind not in the whitelist (`routing-preference`, `user-preference`)
-- empty or whitespace-only text
-- confidence outside (0,1]
-- evidence citations that do not name a real scorecard cell (parsed as
-  `scorecard:<cli>/<signal>`, verified against `Scorecard.HasCell`)
-  or a real retrospective id (parsed as `retro:<id>`, verified against the
-  provided `[]RetroNote`)
-- evidence in any other format (neither scorecard nor retro prefix)
-
-Survivors are capped at `maxCandidates = 5` (a hallucination bound: at worst 5
-bad sentences, each still evidence-checked and printed). Drop reasons are
-human-readable, one per dropped candidate.
-
-**Verb surface** (`cmd/styx/learn.go`, see above): `styx learn --scorecard`
-renders the table above with no memory store touched; `styx learn --list`
-and `styx learn --forget <id>` inspect/reverse the learned
-`routing-preference`/`user-preference` memories the digest writes; bare
-`styx learn` (with an optional `--dry-run`) now runs the full digest —
-implemented as of Task 6. Manual only, by design: no daemon runs the digest
-automatically.
-
-**The digest pass** (`runLearnDigest` in `cmd/styx/learn.go`, called by the
-thin production wrapper `runLearn` which wires a real `memory.NewOllamaEmbedder`
-against `a.routing.Brain.EmbedModel` and a `learn.Digester` against
-`a.routing.Brain.Model`, both pointed at the resolved
-`a.routing.Ollama.Host`). One digest pass is six steps:
-
-1. **Scorecard** — `learn.Build` over `a.tracker.OutcomesSince(now -
-   scorecardWindow)`, same as `--scorecard`.
-2. **Gather** — `store.UnconsumedByKind(KindRetrospective)` plus rated
-   dispatch notes (`Rating`+`Note` on outcome rows) from the same window.
-3. **Propose** — `dig.Propose(ctx, scorecard.Render(), retros, notes)`
-   against the local ollama brain model; an unreachable/erroring ollama
-   returns here and the whole pass aborts with a wrapped error — nothing
-   downstream runs.
-4. **Evidence guard** — `learn.FilterByEvidence` drops any candidate whose
-   citation doesn't name a real scorecard cell or gathered retrospective;
-   every drop is printed (`dropped: "<text>" — <reason>`), never silent.
-5. **Dedupe** — see below.
-6. **Write + consume** — see below.
-
-**Plan-before-write (partial-failure safety)**: after the evidence guard,
-*every* surviving candidate is embedded (`emb.Embed`) and dedupe-checked
-(`store.MostSimilar`) into an in-memory `plannedWrite` list *before any
-store write happens*. If ollama's embed call fails on any candidate midway
-through planning, `runLearnDigest` returns a wrapped error immediately —
-nothing has been written yet and no retrospective has been marked consumed,
-so a flaky/ollama-down run never leaves partial state. This is the same
-plan-then-commit discipline as `execute`'s apply step, applied to memory
-writes instead of file writes.
-
-**Dedupe**: for each planned candidate, `store.MostSimilar(ctx, candidate.Kind,
-vec)` finds the closest same-kind existing memory. Cosine similarity ≥
-`dedupeSimilarity` (`0.9`, `cmd/styx/learn.go`) means "refresh, don't
-duplicate": the plan records the existing row's id instead of a new write.
-Below threshold, the candidate becomes a new memory row.
-
-**Write phase**: runs only after planning completes successfully (and is
-skipped entirely in `--dry-run`, see below). For each planned write:
-- **Dedupe hit** (`dupeID > 0`): `store.UpdateEvidence(ctx, dupeID, text)`
-  overwrites the existing row's text with the refreshed provenance string —
-  same row id, no new memory. Narrated as `refreshed <id> [<kind>]: <text>`.
-- **New row**: `store.Add` with `Source: "styx-learn"`, `Scope: "global"`,
-  `Confidence` carried verbatim from the candidate, and the embedding vector
-  computed during planning. Narrated as `learned <id> [<kind>]: <text>`.
-
-Written/refreshed text always has the provenance suffix appended to the
-candidate's raw sentence: `<sentence> [learned-by styx-learn <YYYY-MM-DD>;
-evidence: <citation>]` — e.g. `codex handles complex specced work well
-[learned-by styx-learn 2026-07-07; evidence: scorecard:codex/complex]`. The
-date is `time.Now()` at write time; the citation is the candidate's raw
-`scorecard:<cli>/<signal>` or `retro:<id>` evidence string, preserved
-verbatim so `--list` and future digest passes can trace it back.
-
-**Consumed-marking timing**: retrospectives gathered in step 2 are marked
-consumed (`store.MarkConsumed`) only *after* every planned write in the write
-phase has succeeded — the very last step of a live (non-dry-run) pass. A
-retrospective is never marked consumed by a dry run, and never marked
-consumed if any write in the phase fails partway (the function returns the
-wrapped error before reaching `MarkConsumed`).
-
-**`--dry-run`**: stops immediately after the plan phase, before the write
-phase. Narrates each planned action without doing it — `would learn [<kind>,
-conf X.XX]: <text>` for new rows, `would refresh memory <id> [<kind>, conf
-X.XX]: <text>` for dedupe hits — followed by `dry run: nothing written,
-retrospectives left unconsumed`. Embeds and `MostSimilar` dedupe checks still
-run during planning (so a dry run still requires ollama to be reachable and
-still surfaces the same loud failure if it isn't), but the store is never
-mutated and retrospectives stay unconsumed for the next real pass.
-
-## Audit (internal/audit)
-
-Per-session REPL audit trails are append-only JSONL files under
-`~/.config/styx/state/audit/<id>/YYYYMMDD-HHMMSS.jsonl`. Each record has
-an RFC3339 timestamp, kind, detail, optional string metadata, and a `Project`
-field (the stable project ID of the repo actually touched). A single session
-audit stream can therefore span multiple bound repos, with each record attributed
-to the project it touched. `/audit` tails the last 20 records and renders the
-project tag alongside each entry.
-
-## Pipelines (internal/pipeline + cmd/styx/auto.go)
-
-`styx auto <goal>` runs 7 stages: research → intel → plan → execute → test →
-review → ship. State persists at `<project>/.styx/runs/<run-id>/state.json`
-after every stage; a lock file prevents concurrent runs; `auto --resume`
-re-enters at the first non-completed stage. `State.Version` (additive,
-`omitempty`, current value `StateVersion = 1`) records the schema generation;
-`LoadState` normalizes missing/zero versions to `StateVersion` on read so
-pre-v1 `state.json` files load without error — the forward-compat contract
-for `--resume`. Stage behaviors are closures on
-`Runner` injected by `auto.go` (e.g. `RunReview` = git diff → synthesized
-claude+codex review → `research.Parse` counts blocking/important findings and
-logs when parsing degrades to the raw-text fallback; failed reviews loop through
-fix attempts via `execute.Apply`). Each review attempt's raw findings are
-persisted atomically to `styx/reviews/<run-id>-attempt-<n>.md` so an exhausted
-fix-loop is diagnosable, and after every fix attempt any dirty worktree is
-committed as `fix(review): apply review fixes (attempt N)` (with the
-attribution trailer) — re-review diffs committed work only, so an
-uncommitting fix agent would otherwise make convergence impossible and later
-trip ship's clean-tree preflight. The execute and fix-loop stages route through
-the `implement` verb: `implementOptions` resolves the channel (codex for
-well-scoped work, claude for `complex` goals) and injects it into
-`execute.Options.Channel` — except claude, which is left nil so `Apply` uses its
-built-in live-streaming claude path.
-
-The ship closure only drafts when PR publication will actually run (neither
-`--no-pr` nor `--no-push`). `internal/prdraft` builds a deterministic context
-packet from pipeline state plus a base-branch diff: base name, commits, touched
-paths, numstat, issue/test references, risk flags, allowlisted labels, and
-explicit test/review check states. `BuildContext` retains default-branch
-semantics; the additive `BuildContextWithBase` accepts an explicit base for the
-standalone stacked-branch path. A completed stage with `SkippedReason` is
-represented and rendered as skipped, never as successful. Pipeline-owned
-checks, draft policy, issue-linking lines, and core labels are not part of
-either model output schema. Ambiguous issue references render as related links
-rather than automatic closing directives, and failure to collect git evidence
-forces a draft PR.
-
-`styx ship [--base <branch>] [--no-pr] [--no-push] [goal...]` is the standalone
-publication path for work that is already committed on the current branch. It
-resolves the cwd/global target and uses `prdraft.DefaultBranch` unless the
-CLI-only `--base` flag selects a stacked-branch base; MCP `pipeline_run ship`
-intentionally does not expose that option. Before any side effect, ship refuses
-an unresolvable explicit base, the selected base branch itself, a dirty
-worktree, or a branch with no commits ahead of the selected base. With full
-publication it passes a minimal in-memory `pipeline.State{Goal, Branch}`
-through the same bounded PR drafter, so test and review checks truthfully
-render as not run; `--no-pr` and `--no-push` skip drafting entirely and stay
-model-free. The resulting title, body, draft flag, and labels flow through
-`execute.Ship`, with the PR URL or a push-skipped/PR-skipped note printed as the
-command result. If PR creation was attempted but failed, the pushed branch
-remains a graceful success, but the CLI prints the metadata error and an
-explicit PR-creation-failed result rather than calling it skipped.
-
-`cmd/styx/pr_draft.go` runs `pr.title` and `pr.body` independently through
-`internal/microtask`: primary, at most one lazily resolved fallback, then a
-deterministic static value. PR titles use strict JSON directly; PR bodies first
-remove an optional whole-response Markdown code fence and one enclosing
-angle-bracket wrapper, then retain strict decoding. Length/shape checks,
-evidence-grounding, contradiction checks, secret-like text rejection, and
-label allowlisting validate model prose. A check with zero attempts renders
-as `not run`, while an attempted failure retains its attempt count. Every
-transport attempt writes usage;
-successful sends remain usage successes even when their prose fails validation,
-so validation cannot open an operational channel breaker. Outcomes separately
-carry validation error kinds plus `verb:<verb>`, `escalated`, and
-`static-fallback` signals as applicable, and use `<run-id>:<verb>` as a rateable
-task reference.
-
-## Research (internal/research, internal/brief)
-
-Convergence loop: drafter (agy) drafts, critic (codex) critiques as structured
-`Critique{Blocking, Important, Nits}`. Only BLOCKING findings gate convergence;
-IMPORTANT findings and nits remain quality signals. The loop also converges when
-the critic repeats the same normalized blocking objections for two consecutive
-rounds, detects draft oscillation by hash comparison, and caps at 6 graded
-drafts without generating an ungraded final revision. Empty, too-short, or
-collapsed revisions retry once, then retain the prior work and end early. Every
-exit selects the graded draft with the fewest blocking findings (then fewest
-important findings, then latest), and the rendered brief preserves unresolved
-critic dissent. The command routes drafter and critic separately and passes each
-decision's model and optional effort through `channel.Request`. `Parse` accepts
-strict JSON, embedded JSON, or keyword sections, and falls back to treating
-garbage as one IMPORTANT finding (never silently converges); parse fallback
-errors are surfaced through progress/status instead of being swallowed.
-`deep.go` extracts cited URLs, fetches (80KB cap), and appends a Sources
-Appendix. Before fetching, `hostBlocked` rejects non-http(s) schemes and
-private/loopback/link-local hosts (SSRF guard on the citation chaser, e.g.
-`169.254.169.254` cloud metadata, `127.0.0.1`, RFC1918 ranges, `.local`); the
-`ChaseSources` loop reports a blocked URL as a distinct "skipped" outcome
-(never silently) alongside its existing succeeded/failed narration and
-tallies. `hostBlocked` only vets the initial URL, so `curlFetch` (the
-extracted curl invocation used by `AgySummarizer`) runs curl with
-`--max-redirs 0`: a page that 302s to a private/loopback/link-local host
-(bypassing the guard) makes curl fail hard (exit 47) instead of silently
-returning the redirect target's body, so a redirect always surfaces as a
-fetch failure, never a silent success with wrong content. The truncated page
-body is embedded in the summarize prompt via
-`buildSummarizePrompt`, fenced between `BEGIN UNTRUSTED CONTENT`/
-`END UNTRUSTED CONTENT` markers with an explicit instruction to treat it as
-data, not instructions (prompt-injection mitigation: fetched pages are
-attacker-controlled input). `brief` atomically writes timestamped
-briefs/reports/plans into the project's configured dirs and resolves the most
-recent brief.
-
-## Debug (internal/debug, cmd/styx/debug.go)
-
-`styx debug [--test <name>] [--file <hint>]... <bug>` runs the normal read-only
-**ultraFerdDebug** pathway. The routed sweeper receives the project as
-`WorkingDir` but never receives `channel.Request.Write`; it reads broadly and
-returns a markdown debug brief with symptom, file:line evidence, ranked
-hypotheses, a described minimal fix, and open questions.
-
-`styx debug --log <file...> [-- <failure description>]` is the failure-triage
-entry mode. `--log` accepts one or more regular log/test-output files (the
-repeatable `--log=<file>` form leaves following words available as the optional
-description). Paths are normalized and deduplicated. The sweep still routes
-through `debug.sweep` and receives the repository as `WorkingDir`; each log is
-also carried as a path-only `channel.Attachment`, while parent directories for
-logs outside the repository are attached through `Request.ExtraRoots` →
-`--add-dir`. Log contents are never read into or interpolated into the prompt.
-The agy prompt instead names the files and requires corpus accounting,
-root-cause clustering, deduplication, and a repository `file:line` code trace
-for every cluster.
-
-Read-only is enforced by the claude/codex channels but NOT by agy — its
-headless CLI auto-approves tool use and has no read-only mode (verified
-empirically: `--sandbox` restricts the terminal, not file writes) — so
-`cmdDebug` applies the same conductor-side tree guard to both entry modes: it
-snapshots `git status --porcelain` before the sweep, re-checks right after it
-(inside the `PersistBrief` hook, before reviews), and any paths the sweep
-touched are narrated loudly and recorded in `Report.SweepDirtied`, which
-renders as a warning section at the top of the report. That expensive brief
-is atomically persisted under the project's `DebugDir` (default `styx/debug`)
-before review starts.
-
-In normal diagnosis mode, Codex and Claude review the brief concurrently and
-independently: Codex checks cited-code misreads, while Claude checks whether the
-proposed cause/fix is fundamental. Log mode scales this down to exactly one
-Codex turn, whose lens checks failure coverage, cluster boundaries, and claimed
-code traces; it neither routes nor invokes `debug.review.claude`. All reviewers
-produce the `research.Critique` JSON shape. Reviewer errors remain visible in
-the report instead of discarding the sweep. Go code computes the verdict
-without another model call: any BLOCKING finding makes it low-confidence and
-unconfirmed; IMPORTANT-only findings make it medium; clean required reviews
-make it high. Each invoked role records a correlated `budget.Event`, and the
-command records one read-risk outcome on success or failure.
-
-The final `# ultraFerdDebug report` contains the mode, input log paths when
-applicable, the brief, the required raw review(s), and the deterministic
-verdict, then is atomically written beside the recoverable brief and
-best-effort indexed as `memory.KindBrief`. This diagnosis pathway does not use
-the auto pipeline lock or `state.json`, so its state shape cannot affect
-`auto --resume`. `debug --review-only <brief> [bug]` is the normal mode's
-recovery path: it skips the sweep and reruns only the two cheap reviews plus
-verdict; combining it with `--log` is rejected.
-
-## Dead code (internal/deadcode, cmd/styx/dead_code.go)
-
-`styx dead-code [path]` performs one read-only repository sweep for unused
-files, functions, and imports. The optional path must resolve to a regular file
-or directory inside the active project (including after symlink resolution);
-it scopes agy's attention while verification still searches the whole project
-for callers. The command routes the sweep through `dead-code`, passes the
-project as `WorkingDir`, forwards the pinned agy model, and never sets
-`channel.Request.Write`.
-
-The sweep prompt requires one JSON object whose `findings` entries carry a
-`file|function|import` kind, exact searchable symbol, repo-relative definition
-path and 1-based line, and rationale. `ParseFindings` accepts strict JSON,
-fenced JSON, or an embedded object defensively. It validates each entry
-independently, caps the accepted input at 500, and turns malformed output,
-invalid entries, missing definitions, and scan errors into report warnings;
-garbage never panics or aborts an otherwise completed sweep.
-
-Because agy's headless CLI can write despite the read-only prompt, `cmdDeadCode`
-reuses `gitTreeState`/`treeStateDiff`: it snapshots immediately before the
-sweep and compares in the pathway's `AfterSweep` hook immediately after agy
-returns, before deterministic verification or Codex. New porcelain entries are
-narrated and rendered as `SweepDirtied` warnings.
-
-`Verify` walks the project once (excluding `.git` and binary files), searches
-each accepted symbol using Unicode identifier boundaries, and excludes only
-the reported definition file+line. No remaining whole-word reference marks a
-finding `CONFIRMED`; one or more references conservatively marks it `REFUTED`,
-with deterministic sorted `path:line` evidence. If any findings are confirmed,
-exactly one read-only Codex turn receives the first five as a bounded sample and
-checks reflection, registration, generated uses, build tags, interfaces, and
-entry-point semantics. With no confirmed findings the review is skipped;
-review failure is retained in the report instead of discarding verification.
-
-The final report includes warnings, tree-guard results, every deterministic
-status/reference, the Codex response or failure, and raw agy JSON. It is written
-atomically through `brief.WriteReport` under `styx/dead-code/`. Sweep and review
-calls share a run id in budget usage, and completion records a read-risk
-outcome on success or failure. The pathway has no pipeline lock or resumable
-state.
-
-`internal/modeljson.Candidates` is the shared defensive recovery seam used by
-dead-code, map-impact, and cross-repo for strict, fenced, or embedded model
-JSON; each pathway still owns and validates its concrete schema. Their command adapters
-share `readPathwayChannelAdapter`, which forwards routed model/effort and
-records correlated sweep/review usage without enabling writes; cross-repo adds
-only its validated repository roots through the adapter's `ExtraRoots` copy.
-
-## Impact mapping (internal/mapimpact, cmd/styx/map_impact.go)
-
-`styx map-impact <symbol|file|diff-spec>` performs one read-only repository-wide
-dependency and change-impact trace. Exactly one input is required. An existing
-regular file inside the active project (after symlink resolution) is classified
-as a file; otherwise a value accepted by `git diff --name-only <value> --`
-(including a ref such as `HEAD~1` or a range) is classified as a diff; remaining
-values are symbols. Directories, outside-project files, empty inputs, and
-flag-shaped inputs are rejected.
-
-The sweep routes through `map-impact`, uses the project as `WorkingDir`, forwards
-the pinned agy model, and never sets `channel.Request.Write`. Its prompt requires
-one JSON object with a `findings` array. Every finding is a directed dependency
-edge with repo-relative, 1-based `source` and `dependent` sites, named symbols,
-a relationship, `direct|transitive` impact, and evidence rationale. Parsing is
-defensive and capped at 500 entries; malformed entries become warnings while
-valid edges are re-encoded into a canonical machine-readable report section;
-the original raw sweep is retained separately for auditability.
-
-Because agy cannot enforce read-only behavior, `cmdMapImpact` snapshots
-`gitTreeState` immediately before the sweep and invokes `treeStateDiff` in
-`AfterSweep` immediately after it returns, before review. Dirtied paths are
-narrated and rendered prominently. If valid edges exist, exactly one read-only
-Codex turn spot-checks the first five, asking whether each cited dependent site
-actually references or relies on the cited source; it returns per-edge
-VERIFIED/REFUTED/UNCERTAIN judgments. Review errors remain in the artifact, and
-no valid edges skips the review.
-
-The final report records the classified input, parser/tree warnings, every
-structured edge, the bounded Codex review, and raw agy JSON. `brief.WriteReport`
-writes it atomically under `styx/map-impact/`. Sweep and review share a run id,
-completion records a read-risk outcome on success or failure, and the pathway
-has no pipeline lock or resumable state.
-
-## Cross-repository links (internal/crossrepo, cmd/styx/cross_repo.go)
-
-`styx cross-repo <root2> [root3...] [-- <question>]` analyzes concrete
-producer/consumer relationships across the active repository and exactly the
-additional git repository roots named before `--`. Every root is resolved
-through symlinks, must name a git top-level directory exactly, and is
-deduplicated. Styx refuses the home directory, `.git`, `.ssh`, known cloud/CLI
-credential directories, keyrings, and keychains before any model is invoked.
-This keeps the agy mount set to the smallest explicitly requested set.
-
-The sweep routes through the seeded `cross-repo` rule, forwards the pinned agy
-model, uses the primary repository as `WorkingDir`, and copies only the other
-validated roots into `channel.Request.ExtraRoots`; the same roots are available
-to one read-only Codex review turn. The agy prompt requires a single JSON
-`findings` object with exact mounted-root strings, repository-relative producer
-and consumer sites, a relationship, contract, and evidence. Parsing uses
-`modeljson.Candidates`, validates each entry independently, caps consideration
-at 500, rejects unknown/same roots and escaping paths, and preserves canonical
-machine-readable findings separately from raw model output.
-
-Because agy cannot enforce read-only access, the command snapshots
-`gitTreeState` for every mounted root before the sweep and diffs every root in
-the mandatory `AfterSweep` hook immediately after it returns. Any changed root
-or post-sweep guard error is a hard failure: parsing and Codex are skipped,
-success is refused, and a loud forensic report identifies the affected root and
-porcelain paths. With a clean guard and valid findings, exactly one Codex turn
-spot-checks the first five producer/consumer links. The final report includes
-all roots, parser warnings, canonical JSON findings, the Codex result or error,
-and raw agy output; `brief.WriteReport` writes it atomically under
-`styx/cross-repo/`. Sweep and review share one run id and the completed command
-records a read-risk outcome on success or failure.
-
-## Execute (internal/execute)
-
-`Apply` applies a plan autonomously with an "implement this plan" prompt. When
-`Options.Channel` is set (the router picked codex for `implement`), it routes
-through that channel with `Write: true` and captures output; when nil it uses
-the built-in claude path (`--dangerously-skip-permissions -p`), which streams
-claude's stderr live. `Ship` handles commit/push/PR (via `gh`), honoring
-`--no-pr`/`--no-push`. For PR publication, callers may supply drafted title,
-body, draft state, labels, and an optional `BaseBranch`; `Ship` owns the final
-`gh pr create` arguments, appends `--base <branch>` only when that option is
-set, and appends styx attribution to the body. Label edits are best-effort
-metadata after creation: failures are reported in `MetadataErrors` without
-erasing the created or recovered PR URL. If create reports an existing PR,
-`Ship` recovers its URL with `gh pr view` before applying labels. Both the auto
-pipeline's ship stage and standalone `cmdShip` call this same publication
-boundary; `cmdShip` performs its branch/worktree/ahead preflight first. A
-failed `gh pr create` still degrades gracefully after the push: recovery with a
-successful `gh pr view` remains silent, while a failed recovery is always
-recorded in `MetadataErrors` rather than swallowed.
+- `internal/execute` is now only publication: `Ship(ctx, ShipOptions)` pushes
+  the branch and creates the PR with `gh` (recovering an already-open PR's URL
+  when creation reports one exists), applies allowlisted labels best-effort,
+  and appends the styx attribution footer to the body. Failures after a
+  successful push are surfaced as `MetadataErrors`, not swallowed.
+- `internal/prdraft` builds the deterministic PR context packet from git
+  facts (`BuildContext` / base-aware variant), validates model prose against
+  the diff, and renders the final title/body with truth-rendered test/review
+  status and a static fallback.
+- `cmd/styx/pr_draft.go` runs the two bounded prose microtasks (`pr.title`,
+  `pr.body`) through `internal/microtask`, routed by `internal/router` — the
+  only remaining consumer of the routing rules — and records each attempt as
+  a usage row.
+- `internal/pipeline` is reduced to the run record those packages share:
+  `State`/`Stage` (goal, branch, per-stage outcome), `NewState`, and
+  `NewRunID` (also used to mint run-ids for conductor dispatch attribution).
+  The staged `styx auto` runner, its lock, and `.styx/runs/` persistence are
+  gone; `ship` builds a `State` in memory.
 
 ## Attribution (internal/attribution)
 
@@ -1506,17 +851,16 @@ and the contributors API are author-only and do not count co-authors),
 `CommitInstruction` (the sentence
 embedded in write-capable agent prompts so agents end every commit with
 the trailer), and `PRFooter` (the "Generated with styx" link appended to
-PR bodies). Four consumers: `execute.buildPrompt` (auto-pipeline
-implementers), `execute.Ship` via `prBody` (PR bodies, default and
-caller-supplied), and the conductor's `dispatch`/`dispatch_parallel`
+PR bodies). Three consumers: `execute.Ship` via `prBody` (PR bodies, default
+and caller-supplied), the conductor's `dispatch`/`dispatch_parallel`
 via `attributedMessage` (edit/ship-risk messages; read-risk dispatches
-and local one-shots pass through untouched), plus `conductorGuidance`,
+and local one-shots pass through untouched), and `conductorGuidance`,
 which embeds `CommitInstruction` in the conductor guidance so
 commits made directly by the conductor carry the styx trailer.
 
 ## Shipgate (internal/shipgate)
 
-Server-side confirmation for ship-risk MCP actions — commit/push/PR — before the MCP server executes them. The gate is isolated from styx business logic (stdlib only) so it holds for any MCP host. Supports three modes: `handshake` (default) relays a single-use token through the brain for user confirmation; `tty` prompts on `/dev/tty` directly, bypassing the brain; `off` allows all actions (scripting). Tokens expire after 10 minutes, the handshake message states that TTL, and tokens are bound to their action — reuse is denied, and a token for one action does not unlock another. See conductor spec §6.
+Server-side confirmation for ship-risk MCP actions — commit/push/PR — before the MCP server executes them. The gate is isolated from styx business logic (stdlib only) so it holds for any MCP host. Supports three modes: `handshake` (default) relays a single-use token through the brain for user confirmation; `tty` prompts on `/dev/tty` directly, bypassing the brain; `off` allows all actions (scripting). Tokens expire after 10 minutes, the handshake message states that TTL, and tokens are bound to their action — reuse is denied, and a token for one action does not unlock another.
 
 ## Route gate — `styx hook` (cmd/styx/hook.go)
 
@@ -1540,29 +884,29 @@ hook bug or malformed payload can never brick a session (which always has
 `dispatch` as the recorded escape hatch). Two events:
 
 - **`pretooluse`** — denies the crisp "substantive work I'm doing myself"
-  markers with a redirect to `pipeline_run research` / `dispatch`: `WebSearch`,
+  markers with a redirect to `dispatch`: `WebSearch`,
   `WebFetch`, `Task`; `Bash` **only** when it shells out to fetch a remote
   http(s) host (curl/wget to non-localhost — a chain like `curl URL | sed`);
   and `mcp__*` tools whose name matches `(web|search|fetch|research|scrape|crawl)`
   (catches `mcp__exa__web_search_exa` while preserving Gmail/Calendar/Drive/
   context7). Emits `{permissionDecision:"deny", permissionDecisionReason:...}`.
-- **`posttooluse`** — appends one JSONL record (`ts, session_id, tool, cwd`) to
-  `<stateDir>/inline-activity.jsonl` so the previously-invisible inline burn is
-  auditable by the self-improvement loop, plus a soft `additionalContext` nudge
-  for high-signal tools. Deliberately **not** the budget ledger: one ledger row
-  == one subscription *message* against the 5h/weekly windows, and a tool call
-  is not a message.
+- **`posttooluse`** — emits a soft `additionalContext` reminder to prefer
+  dispatch for the same high-signal tools. Only reachable in `audit` mode,
+  since `block` denies those calls before they run. It records nothing: the
+  `inline-activity.jsonl` log it used to append to had no reader and was
+  removed (an existing file under the state dir is stale and can be deleted).
 
 Controlled by `[conductor] route_gate` (block | audit | off, default block):
-`block` installs both hooks; `audit` installs only the PostToolUse recorder
-(never blocks); `off` installs no hooks. The launcher always writes its
+`block` installs both hooks; `audit` installs only the PostToolUse reminder
+(never blocks); `off` installs no hooks. Both matchers cover
+`WebSearch|WebFetch|Task|Bash|mcp__`. The launcher always writes its
 settings file because it also disables Claude Code's built-in attribution;
 route-gate mode controls only the hooks object. The launcher's
 `buildConductorSettings` is fail-closed on an unrecognized mode — anything but
 `audit`/`off` installs the full block gate. The gate flips the model's default
 (inline now costs more than dispatch for high-signal cases) but cannot make a
 determined `Read`+`curl`+`Grep` chain impossible — the `Bash` matcher narrows
-the curl case, the audit tier and guidance prose cover the fuzzy remainder.
+the curl case, and guidance prose covers the fuzzy remainder.
 Codex has no equivalent deny hook in this integration: any non-`off` mode
 degrades to guidance-only routing, with a one-line `logStatus` notice before
 the Codex TUI takes over.
@@ -1625,9 +969,8 @@ target was given), loads
 then assembles the final guidance via the pure `conductorGuidance(base,
 focusName, extraNote, prefs, userPrefs string) string`: it appends a "This
 session's project" section naming the focus project's registry alias (so the
-brain knows what to pass as `project` on `dispatch`/`thread_status`/
-`memory_save`; an empty `project` also resolves to this repo — see Task 4
-above), then a note about any extra repos, then two learned-preference
+conductor knows what to pass as `project` on `dispatch`/`thread_status`/
+`memory_save`; an empty `project` also resolves to this repo), then a note about any extra repos, then two learned-preference
 sections — `## Routing preferences (learned)` from `recallRoutingPrefs()`
 and, after it, `## User preferences (learned)` from `recallUserPrefs()` —
 each omitted entirely when empty — followed by `## Commit attribution`,
@@ -1643,9 +986,8 @@ embedding-based `recallRoutingPrefs(a *app)` that built an
 `user-preference` memory text into the routing section (and vice versa) and
 depended on ollama being reachable at launch time. The kind-exact
 `TopByKind` switch fixes both: it is exact per-kind (no cross-contamination
-between the two sections) and embedder-free, so guidance injection — the
-entire application mechanism for `styx learn`'s output, see "Learning"
-above — still works with ollama down; any store-open/read failure is
+between the two sections) and embedder-free, so guidance injection still
+works with ollama down; any store-open/read failure is
 best-effort, narrated via `logStatus`, and yields `""` rather than blocking
 the launch. It resolves the running binary via
 `os.Executable()` (so the spawned Claude Code always shells back out to
@@ -1653,25 +995,23 @@ the launch. It resolves the running binary via
 Claude Code is running, it talks back to styx exclusively through the MCP
 server it just configured (`styx mcp`, started as a subprocess by Claude
 Code itself per the written config — see "MCP server" and "Conductor MCP
-tools" below): `route`/`budget_status`/`channel_health`/`get_intel`/
-`refresh_intel`/`recall` for the routing brain and memory, `dispatch`/
-`thread_status` for delegating to persistent claude/codex/agy threads or local
-ollama/MLX one-shots, and `memory_save`/`pipeline_run` for writing memories and running
-the research/review/intel/auto/debug pipelines (`auto` alone is gated by
-`internal/shipgate`). No code path in the launcher itself talks to a
+tools" below): `budget_status`/`channel_health`/`recall` for budget posture
+and memory, `dispatch`/`dispatch_parallel`/`collect`/`thread_status` for
+delegating to persistent claude/codex/agy threads or local ollama/MLX
+one-shots, and `memory_save`/`pipeline_run` for writing memories and
+shipping (gated by `internal/shipgate`). No code path in the launcher itself talks to a
 provider API or the MCP protocol — it only shells out to the `claude` CLI
 and writes a config file for it to read.
 
 ## MCP server (internal/mcpserver + cmd/styx/mcp.go + cmd/styx/mcp_conductor.go)
 
-A transport-only JSON-RPC-over-stdio MCP server (`styx mcp`) exposing the
-routing brain and the conductor dispatch surface as fourteen tools for MCP
-hosts like OpenClaw or Claude Code: `route`, `budget_status`, `record_usage`,
-`channel_health`, `get_intel`, `refresh_intel`, `recall`, `dispatch`,
-`dispatch_parallel`, `thread_status`, `memory_save`, `pipeline_run`,
-`rate_dispatch`, and `collect`. Pure stdlib, no provider SDK; stdout carries
+A transport-only JSON-RPC-over-stdio MCP server (`styx mcp`) exposing nine
+tools to the conductor host: `budget_status`, `channel_health`, `recall`,
+`dispatch`, `dispatch_parallel`, `thread_status`, `memory_save`,
+`pipeline_run`, and `collect`. Pure stdlib, no provider SDK; stdout carries
 the protocol, status stays on stderr. `cmd/styx/mcp.go` adapts tool args onto
-`internal/router`, `internal/budget`, `internal/intel`, and `internal/memory`.
+`internal/budget` and `internal/memory`; `cmd/styx/mcp_conductor.go` owns the
+dispatch surface.
 
 **Cancellable root context (no daemons).** `cmdMCP` opens `ctx, cancel :=
 context.WithCancel(context.Background())` and `defer cancel()` before doing
@@ -1719,11 +1059,10 @@ without a nil check. Calling the emitter writes a
 line via `s.write`, interleaved with (but never colliding with) the eventual
 `tools/call` response — stdout carries JSON-RPC exclusively, so this is the
 only channel for mid-call narration; `logStatus` stays on stderr.
-`pipeline_run` also emits a progress heartbeat every 60 seconds while a
-pipeline is active, preventing host no-progress timeouts during a long silent
-model turn. Heartbeats and research/debug stage narration share one
-mutex-guarded monotonic counter, stop when the handler returns, and honor call
-context cancellation.
+`pipeline_run` also emits a progress heartbeat every 60 seconds while `ship`
+is running, preventing host no-progress timeouts during a long silent step.
+Heartbeats use a mutex-guarded monotonic counter (`progressNotifier`), stop
+when the handler returns, and honor call context cancellation.
 
 **Concurrent `tools/call`, cancellation, and the Serial lane.**
 `tools/call` requests run concurrently, one goroutine per call, tracked by
@@ -1738,7 +1077,7 @@ answered 4 minutes after its Esc and killed the styx connection). EOF-
 cancelled calls still answer best-effort. `initialize` and `tools/list`
 answer inline. On EOF the server cancels and drains every in-flight call
 before returning. Tools whose handlers are not audited for concurrent use
-set `Tool.Serial` and share a single lane (`pipeline_run`, `refresh_intel`)
+set `Tool.Serial` and share a single lane (`pipeline_run`)
 — a capacity-1 channel, not a mutex, so a queued call (a) narrates
 "queued: waiting for the running serial tool to finish" via ProgressFn when
 the host asked for progress, (b) honors cancellation while waiting, and
@@ -1746,67 +1085,40 @@ the host asked for progress, (b) honors cancellation while waiting, and
 the lane frees and the ctx fires together) so a cancelled retry never runs
 long after the host gave up on it.
 
-**`route` v2 additive fields.** `routeResult` gained five fields that v1
-consumers safely ignore (all `omitempty` except `blocked_by_budget`):
-`classified_signals` (the signal slice actually used for routing — either the
-caller's `signals` or, when omitted, whatever `signals.Extract` derived from
-the task, so a consumer can see what drove the decision), `floor`, `tier_plan`
-(`{acceptable, chosen, escalate_to}`), `blocked_by_budget`, and
-`retry_after_s` (populated only when `blocked_by_budget` is true — the
-smallest positive `RetryAfter` across the acceptable targets' channels, via
-`minRetryAfter`, or 0 if unknown). Two value-shape decisions consumers must
-respect:
-- **`floor` is a bare capability-tier keyword** (`local` | `haiku` | `sonnet`
-  | `opus`), never a `channel:model` string — it names a minimum rank on
-  `signals.Tier`, not a specific target. `tier_plan.acceptable`/`chosen`/
-  `escalate_to`, by contrast, ARE `channel:model` strings (or bare channel
-  tokens) naming actual routing targets.
-- **`channel_health.error_kinds` uses friendly, zero-filled keys** —
-  `timeout`/`killed`/`rate_limit`/`server`/`other` — mapped from the raw stored
-  `429`/`5xx`/etc. labels via `budget.healthKind`; a consumer can always index
-  all five keys without a presence check.
-
-**Four new tools.**
-- `channel_health` — per-channel (or all five) circuit-breaker state,
-  recent failure count, the zero-filled error-kind buckets above, and
-  remaining cooldown seconds, read straight off the existing usage log (no
-  new state). Backed by `budget.Tracker.ChannelHealth`.
-- `get_intel(project, section?)` — returns the persisted per-project intel
-  index (or one named section: `conventions`, `key_symbols`, `modules`,
-  `file_tree`, `recent_commits`, `open_todos`) plus `stale`/
-  `staleness_reason`. A read never rebuilds; a missing index reports
-  `stale: true` with reason `"no index built yet"` rather than erroring.
-- `refresh_intel(project)` — the deliberate write path: rebuilds the index
-  via `intel.Build` (agy module/key-symbol summaries) and rewrites
-  `.claude/context.md`.
+**Base tools.**
+- `budget_status(channel?)` — per-channel (or all five) 5h and weekly message
+  counts, limits, percentages, and cooldown. A read error on one channel
+  yields a snapshot flagged `stale: true` rather than failing the call.
+- `channel_health(channel?)` — per-channel (or all five) circuit-breaker
+  state, recent failure count, error-kind buckets, and remaining cooldown
+  seconds, read straight off the usage log (no new state). Backed by
+  `budget.Tracker.ChannelHealth`. **`error_kinds` uses friendly, zero-filled
+  keys** — `timeout`/`killed`/`rate_limit`/`server`/`other` — mapped from the
+  raw stored `429`/`5xx`/etc. labels via `budget.healthKind`; a consumer can
+  always index all five keys without a presence check.
 - `recall(project, query, k?)` — returns decayed top-k project + global
   memory hits (`memory.Recall`, confidence × recency decay). Degrades loud:
   an unavailable local-Ollama embedder becomes a `channel.ClassifiedError`,
   never an empty result presented as success.
 
-`get_intel`, `refresh_intel`, and `recall` all resolve their `project`
-argument through `resolveProjectStrict`, which has no cwd fallback (an MCP
-server's cwd is not the caller's project) and turns an empty/unknown project
-into a `channel.ClassifiedError` rather than a silent default — the shared
-cross-cutting contract for every project-scoped v2 tool. This differs
+`recall` resolves its `project` argument through `resolveProjectStrict`,
+which has no cwd fallback and turns an empty/unknown project into a
+`channel.ClassifiedError` rather than a silent default. This differs
 deliberately from the conductor tools' `managerFor` (see "Conductor MCP
 tools" below): there, an empty `project` resolves to the server's launch-
-directory project instead of erroring, because the conductor case matches
-`pipeline_run`'s cwd-anchored model rather than the routing-brain tools'
-always-explicit one.
+directory project instead of erroring.
 
 ## Conductor MCP tools (cmd/styx/mcp_conductor.go)
 
-`dispatch` and `thread_status` give a frontier-brain MCP consumer (Claude
-Code, per the conductor spec) a dispatch surface onto the same
-`internal/agent` thread machinery the REPL uses, without going through the
-REPL loop.
+The dispatch surface: these tools give the conductor (Claude Code or Codex)
+access to the `internal/agent` thread machinery, local one-shot tasks,
+memory writes, and `ship`.
 
 - `conductorDeps` (`a *app`, `gate *shipgate.Gate`, `emb memory.Embedder`,
   `reg *taskRegistry` — the background dispatch registry, nil-safe on every
   read path — `board *activity.Board` — one shared liveness board fed by every
   managed `Manager` (`Board: d.board`), so sync and background dispatches alike
-  record activity — `mirror func() error` (Task 9) — a debounced disk-mirror
+  record activity — `mirror func() error` — a debounced disk-mirror
   writer, nil if the state dir couldn't be prepared — a mutex-guarded
   `managers map[string]*managed` cache keyed by project ID, and a
   mutex-guarded `gmem *memory.Store` — lazy handle on the shared `global.db`,
@@ -1834,16 +1146,14 @@ REPL loop.
   and after; the mechanical pulse (`conductorDeps.pulse`, see the Activity
   section) covers mid-run freshness, so these brackets are just the
   start/end frames.
-  `conductorTools(d)` returns seven tools: `dispatch`, `dispatch_parallel`,
-  `thread_status`, `memory_save`, `pipeline_run`, `rate_dispatch`, and
-  `collect`. (Deviation
-  from the Task 8 brief, which put the board on the per-project `managed`
-  struct: the board must exist at `newConductorDeps` time to thread into the
-  registry, which is created before any `managed` — so it lives on
-  `conductorDeps` and is shared into every Manager, mirroring how the REPL
-  session owns one board across bound projects.)
-- `conductorDeps.managerFor(alias)` lazily binds a project exactly the way
-  `replSession.bind` does (`cmd/styx/repl.go`): opens `<memDir>/<projectID>.db`
+  `conductorTools(d)` returns six tools: `dispatch`, `dispatch_parallel`,
+  `thread_status`, `memory_save`, `pipeline_run`, and
+  `collect`. (The board lives on `conductorDeps`, not the per-project
+  `managed` struct, because it must exist at `newConductorDeps` time to
+  thread into the registry, which is created before any `managed`; it is
+  shared into every Manager.)
+- `conductorDeps.managerFor(alias)` lazily binds a project: opens
+  `<memDir>/<projectID>.db`
   via `memory.Open`, loads `agent.LoadThreads(projectID)`, wires the
   claude/codex/agy adapters (`agent.NewClaudeAdapter/NewCodexAdapter/
   NewAgyAdapter`), the shared budget tracker, an ollama-backed `Summarize`
@@ -1851,7 +1161,7 @@ REPL loop.
   subprocess timeout (default 10m). Resolution: an **empty alias resolves to
   the server's cwd project** via `resolveGlobalTarget("")` — the launcher
   starts `styx mcp` in the launch directory, so cwd IS the caller's project
-  for the conductor, matching `pipeline_run`'s own cwd resolution. A
+  for the conductor, matching `pipeline_run ship`'s own cwd resolution. A
   **named alias resolves strictly**, no fallback, via
   `target.Resolve(target.Spec{Alias: alias})`. Either way, a resolution
   failure is wrapped as `resolve project %q: %w (registered projects: %s)`
@@ -1888,8 +1198,7 @@ REPL loop.
   `spec := agent.DispatchSpec{Thread, CLI, Model, Message, ExtraRoots,
   ReadOnly}` consumed by both forks below.
 
-- **Awaited by default — spawn + observe (spec: awaited-dispatch, superpowers
-  2026-07-08).** This is the governing behavior: `background` absent/`false`
+- **Awaited by default — spawn + observe.** This is the governing behavior: `background` absent/`false`
   no longer calls `agent.Manager.Dispatch` directly. Instead the handler
   spawns an ordinary `taskRegistry` task — `runFn(bctx, id)` sets
   `ameta.TaskID = id`, brackets `m.mgr.Dispatch(bctx, spec, nil)` with
@@ -1911,44 +1220,25 @@ REPL loop.
   old sync result that now always carries `task_id` — or, on a task error,
   `finishDispatch`'s wrapped `dispatch <cli>: %w` string surfaces as the
   tool error. **Cancellation detaches.** If the call's `ctx` is cancelled
-  mid-await (host Esc → `notifications/cancelled`, per-call cancellation
-  wired in Task 1; or the server's EOF drain), `awaitTasks` returns
+  mid-await (host Esc → `notifications/cancelled`, or the server's EOF drain), `awaitTasks` returns
   `{Detached: true}` without claiming anything, and the handler returns
   `{detached: true, task_id, note}` — the task keeps running unclaimed on
   the registry's root context and stays fetchable via `collect`; the work
   itself is never lost, only the in-call observation of it. A nil `d.reg`
   (registry unavailable) is rejected loudly rather than silently falling
   back to a direct `Dispatch` call.
-  **Every dispatch completion — a local one-shot branch, the awaited
-  fork, and the background fork alike — appends one `budget.Outcome` row**
-  via `(*Tracker).RecordOutcome` (see "Budget tracker" `outcomes` table):
-  CLI, resolved model, risk, wall-clock duration, real token counts, and
-  `Signals` (routing signals extracted from the raw message via
-  `dispatchSignals` → `signals.Extract("dispatch", []string{message},
-  config.Project{})`, comma-joined — recorded for learning, not routing,
-  since the conductor picks the cli explicitly). `ErrorKind` is `""` on
-  success, else the channel's `channel.ClassifiedError.Kind` when the
-  dispatch error wraps one, else `"other"` (`outcomeErrKind`). As with the
-  budget-event record above, an outcome-record failure is narrated via
-  `logStatus` and never fails an otherwise-completed dispatch — this is
-  the plan's one sanctioned soften of "never swallow errors". Awaited
-  outcome rows now carry a non-empty `TaskID` with `Background: false`
-  (distinguishing them from `background: true` rows, which carry both
-  `TaskID` and `Background: true`) — before this task only background rows
-  ever set `TaskID`. Post-dispatch bookkeeping (append the outcome row,
-  wrap a dispatch error as `dispatch %s: %w`, or shape the success result
-  map) is the shared `(*conductorDeps).finishDispatch(ctx, dispatchMeta, res
-  agent.TurnResult, dispatchErr error) (map[string]any, error)` method —
-  built from a `dispatchMeta{ProjectID, Thread, CLI, Model, Risk, Signals,
-  TaskID, Background, Start}` struct assembled before either fork's
-  `Manager.Dispatch` runs. `finishDispatch` is the one function every task
-  completion (awaited or background) shares — reused verbatim, not
-  reimplemented.
+  Usage is recorded inside `Manager.Dispatch` (one `budget.Event` per turn),
+  so the handlers do no further bookkeeping: the shared
+  `finishDispatch(dispatchMeta, res agent.TurnResult, dispatchErr error)`
+  wraps a dispatch error as `dispatch %s: %w` or shapes the success result
+  map from a `dispatchMeta{Thread, CLI, Model, Start}` assembled before
+  either fork's `Manager.Dispatch` runs. Every task completion (awaited or
+  background) goes through it.
 - **`background: bool`** — `dispatch` takes an optional `background`
   argument. `true` spawns the same kind of `taskRegistry` task as the
   awaited path above (same `spec`, same `d.reg.Spawn` call) but skips the
   observer entirely, returning `{task_id, thread, cli, status}` immediately
-  instead of waiting for the turn to finish; `collect` (Task 8) later
+  instead of waiting for the turn to finish; `collect` later
   fetches the result. Spawn-time work runs in this fixed order, deliberately
   front-loaded so failures are synchronous and cheap — nothing here touches
   the (potentially expensive) project/thread resolution that follows:
@@ -2006,64 +1296,32 @@ REPL loop.
   `paths.MemoryDir()` (opened once per
   `conductorDeps`, no project resolution needed) — with `Project: ""` and
   `scope` defaulting to `"global"`; the launch-time guidance injection
-  (Task 7) reads this same store. All other kinds keep writing through
+  reads this same store. All other kinds keep writing through
   `managerFor(project).mem.Add` with `scope` defaulting to `"project"`.
   Every write uses `Source: "conductor"`, `Confidence: 0.9`. Returns
   `{saved, id}`.
-- `pipeline_run(pipeline, arg?, confirm_token?)` — `pipeline` is one of
-  `research|review|intel|auto|debug|ship`; an unknown value is rejected
-  **before** the ship gate so it errors loudly regardless of gate mode. `auto`
-  (which ships: branch→push→PR) and standalone `ship` then run the same
+- `pipeline_run(pipeline, arg?, confirm_token?)` — `ship` is the only
+  pipeline (the tool keeps its name and `pipeline` argument for
+  compatibility with existing guidance and transcripts). Any other value is
+  rejected **before** the ship gate with an error pointing at `dispatch`, so
+  it errors loudly regardless of gate mode. `ship` then runs the same
   `internal/shipgate` handshake as `dispatch` risk=ship, keyed
-  `"pipeline:auto"` and `"pipeline:ship"` respectively — denied gates return
-  the raw `shipgate.Result` for the brain to relay. The original five calls
-  mirror the REPL's `pipelines` map (`cmd/styx/repl.go` around line 625), with
-  standalone ship added through the shared CLI function: `research`
-  → `cmdResearch(ctx, d.a, prog, []string{arg})` then, on success,
-  `indexNewestBrief` into the project's memory store (best-effort like the
-  REPL's entry; failures are narrated via `logStatus`, never fail the
-  completed research); `review` → `cmdReview(ctx, d.a, nil)`; `intel` →
-  `cmdIntel(ctx, d.a, []string{proj.Name})`; `auto` → `cmdAuto(ctx, d.a,
-  []string{arg})`; `debug` → `cmdDebug(ctx, d.a, prog, []string{arg})`, then
-  best-effort indexes the newest report; `ship` → the shared `runShip(ctx, d.a,
-  []string{arg})` helper, publishing the cwd branch's committed work through
-  the same validated drafting and execute path as the CLI verb. The ship
-  result additionally includes `pr_url` (empty when no PR exists) and
-  `metadata_errors` so graceful publication degradation is visible to the MCP
-  caller. All six pipeline
-  commands now take the caller's context as their first parameter (CLI paths
-  pass `context.Background()`; the REPL
-  passes its per-command ctx) — the handler passes its per-call ctx so a
-  host cancel actually kills the drafter/critic subprocesses via
-  `exec.CommandContext` instead of leaving a zombie pipeline burning
-  subscriptions with the Serial lane held. `prog` is `d.a.progress` unless
-  the host sent a `progressToken`, in which case it is a `progress.New`
-  tracker over `progressFnWriter` — an `io.Writer` that turns each non-TTY
-  narration line ("Round 2/6: critiquing draft") into a
-  `notifications/progress` message, so a 20-minute research run no longer
-  looks identical to a hang. `cmdResearch`'s completion lines ("✓ Brief
-  saved", "Status:") moved from `fmt.Printf` to `logStatus` — status
-  narration belongs on stderr, and in MCP mode stdout is the protocol. Where the
-  REPL uses its focused project, `pipeline_run` uses the server's **cwd
-  project** via `resolveGlobalTarget("")` (the launcher starts `styx mcp`
-  in the project dir) — the same resolution research/review/auto perform
-  internally. The project-scoped tools (`dispatch`, `thread_status`,
-  `memory_save`) now match this: their shared `managerFor(alias)` resolves
-  an empty alias to the same cwd project via `resolveGlobalTarget("")`,
-  while a named alias still resolves strictly (no fallback) via
-  `target.Resolve`; `managerForProject` binds an already-resolved project
-  for the research/debug indexing step. On success returns `{pipeline, done:
-  true, note}` pointing at `styx/research/`, `styx/debug/`, and `styx/plans/` for
-  artifacts; the ship result also carries `{pr_url, metadata_errors}`.
-- `rate_dispatch(thread_or_task, ok, note?)` — stamps a rating onto the
-  **most recent matching outcome row** (by thread name or background task
-  id) via `(*budget.Tracker).RateOutcome`, feeding the future `styx learn`
-  loop. Rejects an empty `thread_or_task` before calling the tracker (a
-  plain error, not a tracker round-trip); `RateOutcome` itself errors loudly
-  on an unknown ref too, so there's no silent no-op. `ok: true` writes
-  `Rating: "good"`, `false` writes `"bad"`; `note` is freeform and optional.
-  Guidance baked into the tool description: rate only notable outcomes, not
-  every dispatch. Returns `{rated: true, outcome_id, target}`.
+  `"pipeline:ship"` — a denied gate returns the raw `shipgate.Result` for
+  the conductor to relay. Once allowed, the handler calls the shared
+  `runShip(ctx, d.a, []string{arg})` helper, publishing the cwd branch's
+  committed work through the same validated drafting and publish path as the
+  CLI verb (see "Ship"). It passes its per-call ctx, so a host cancel kills
+  the drafting and `git`/`gh` subprocesses via `exec.CommandContext` instead
+  of leaving them running with the Serial lane held. When the host sent a
+  `progressToken`, a `progressNotifier` heartbeat narrates
+  "ship: still running" every 60 seconds so a slow publish does not look
+  like a hang. The project is the server's **cwd project** via
+  `resolveGlobalTarget("")` (the launcher starts `styx mcp` in the project
+  dir); the project-scoped tools (`dispatch`, `thread_status`,
+  `memory_save`) match this through `managerFor("")`. Returns `{pipeline,
+  done: true, pr_url, metadata_errors}` — `pr_url` is empty when no PR
+  exists, and `metadata_errors` makes graceful publication degradation
+  visible to the caller.
 - `collect(task_id?, wait?, timeout_s?)` — the read side of async dispatch,
   backed by the shared `collectOne(reg *taskRegistry, tk bgTask)
   map[string]any` helper. The optional fields are additive; omitting `wait`
@@ -2102,7 +1360,7 @@ REPL loop.
     finish is returned while unfinished work stays in `pending`, then adds
     `timed_out: true` or `detached: true` respectively.
   - Blocking `collect` is not `Serial`: it only uses the registry's guarded
-    `Get`/`Snapshot`/`Claim` operations, so it cannot hold the shared pipeline
+    `Get`/`Snapshot`/`Claim` operations, so it cannot hold the shared Serial
     lane for minutes. Two overlapping waits on the same id may both observe
     and deliver the result before either claims it; duplicate delivery is
     acceptable, while result loss is not.
@@ -2119,7 +1377,7 @@ REPL loop.
   (validation, budget, agent error) are per-entry results — the call errors
   only on malformed arguments. Cancellation detaches all spawned tasks.
   read|edit only; ship and ollama stay single-dispatch.
-- **Piggyback (Task 9)** — `withBackgroundStatus(tools []mcpserver.Tool, reg
+- **Piggyback** — `withBackgroundStatus(tools []mcpserver.Tool, reg
   *taskRegistry) []mcpserver.Tool` (`cmd/styx/mcp_tasks.go`) is the single
   decoration point that keeps background work from being forgotten. It wraps
   the complete `append(mcpTools(a), conductorTools(d)...)` set and, after a
@@ -2147,18 +1405,15 @@ REPL loop.
 
 ### Background task registry (cmd/styx/mcp_tasks.go)
 
-`taskRegistry` is the in-memory, mutex-guarded heart of async dispatch (B1):
+`taskRegistry` is the in-memory, mutex-guarded heart of async dispatch:
 it owns every background task of one `styx mcp` process and enforces the cap
 and ordering rules that keep background work from racing a project's own
-stateful sessions. Task 5 lands the registry itself (cap, ordering,
-collect/claim); Task 6 wires the state-file mirror (`writeTaskFile`) and
-startup orphan adoption; Task 7 wires the `dispatch(background: true)` tool
-surface on top (see "Conductor MCP tools" above) and `cmdMCP`'s startup
-sequencing — constructing the registry on the server's cancellable root
-context, registering `r.dir`, and calling
-`adoptOrphanedTaskFiles`/`adoptOrphans` before serving (see "MCP server"
-above); `collect` (Task 8) is the read side that surfaces `Get`/`Claim`
-results to the caller.
+stateful sessions. It covers the registry itself (cap, ordering,
+collect/claim), the state-file mirror (`writeTaskFile`), and startup orphan
+adoption. `cmdMCP` constructs it on the server's cancellable root context,
+registers `r.dir`, and calls `adoptOrphanedTaskFiles`/`adoptOrphans` before
+serving (see "MCP server" above); `dispatch` spawns into it and `collect` is
+the read side that surfaces `Get`/`Claim` results to the caller.
 
 - **States** — `taskQueued` ("queued"), `taskRunning` ("running"),
   `taskDone` ("done"), `taskError` ("error"), `taskOrphaned` ("orphaned").
@@ -2215,8 +1470,7 @@ results to the caller.
 - **No sync bypass — every dispatch goes through the registry.** The
   `Busy(projectID, thread, risk)` guard that used to let a *synchronous*
   `dispatch` call check for a colliding live background task and error
-  loudly (`thread %q is busy with background task %s`) is gone (removed by
-  the awaited-dispatch task, superpowers 2026-07-08): since `dispatch`
+  loudly (`thread %q is busy with background task %s`) is gone: since `dispatch`
   awaits by default via `Spawn` + `awaitTasks` (see "Conductor MCP tools"
   above), a thread or project-write collision now hits the same
   `conflictLocked` ordering rules a `background: true` collision always
@@ -2237,7 +1491,7 @@ results to the caller.
   only status metadata; a finished-but-uncollected task surviving a crash is
   a reported loss, not something to resume.
 - **Startup orphan adoption** — `adoptOrphanedTaskFiles(dir, maxClaimedAge)`
-  scans `dir` once at `styx mcp` startup (wired in Task 7's `cmdMCP`, using
+  scans `dir` once at `styx mcp` startup (from `cmdMCP`, using
   `paths.TasksDir()`). Every UNCLAIMED file, regardless of the state it
   recorded (`queued`/`running`/`done`/`error`/already-`orphaned`), is a loss:
   the process that owned it is gone and its result — if any — lived only in
@@ -2246,14 +1500,14 @@ results to the caller.
   is still returned in-memory even if the on-disk flip can't be persisted,
   so the next scan simply retries the flip) and returned to the caller.
   `(*taskRegistry).adoptOrphans(files)` inserts the returned orphans into a
-  fresh registry as `o1`, `o2`, … entries so `collect` (Task 8) and the
+  fresh registry as `o1`, `o2`, … entries so `collect` and the
   status-line piggyback report them; an orphan's `Err` explains the loss
   (`"lost when styx mcp exited (state was ...); no result — re-dispatch if
   still needed"`) so the caller knows to re-run the work, never that it will
   silently resume. An unclaimed orphan file keeps resurfacing on every scan
   until something calls `Claim` on it; claiming re-persists the file so it
   stops. Claimed files whose `Finished` timestamp is older than
-  `maxClaimedAge` (7 days, wired in Task 7) are pruned (`os.Remove`) during
+  `maxClaimedAge` (7 days) are pruned (`os.Remove`) during
   the same scan — claimed files are never orphans, only prune candidates.
 
 **Awaiter (`cmd/styx/mcp_await.go`).** Awaited dispatches and blocking
@@ -2285,8 +1539,8 @@ runs one way, agent → activity. `NewBoard()` starts empty on the wall clock
 one-line activity string for an agent label, marking it live and appending to
 a per-agent ring buffer capped at `recentCap` (20) entries. Each in-memory
 `recentEvent` stores both `At` and `Summary`, enabling deterministic idle/rate
-signals while keeping the watcher's prompt small. `Recent(label)` continues
-to derive the original `[]string` view, while `RecentEvents(label)` returns a
+signals while keeping the watcher's prompt small. `Recent(label)` derives a
+plain `[]string` view (used by tests), while `RecentEvents(label)` returns a
 copied timestamped view in oldest-first order. `Done(label, elapsed)` marks an
 agent finished with its total elapsed time. `Snapshot()` returns an
 `[]AgentState` (`Label`, `Last`, `LastAt`, `Done`, `Elapsed`, `Recent`) in
@@ -2297,13 +1551,12 @@ Labels are opaque keys: the
 `agent.Manager` writes project-namespaced ones (`agent.BoardLabel` →
 `"<projectID>/<thread>"`) so the single board shared across projects never
 collides; `activity.Render` strips the `"<projectID>/"` prefix (via
-`displayLabel`) so `/watch` and the live renderer show the bare thread name. `SetWatcherNote`/
+`displayLabel`) so `styx watch` shows the bare thread name. `SetWatcherNote`/
 `WatcherNote` hold the ollama watcher's latest health read as a single
-string. **Wiring (Task 8):** both the REPL session and the conductor own one
-`Board`, injected into every `agent.Manager` (`Manager.Board`) so every turn
-records liveness; the REPL exposes it via `/watch` and an inline parallel-
-dispatch heartbeat, the conductor via the piggyback bg line and its own
-watcher goroutine (see the `repl.go` and "Conductor MCP tools" sections).
+string. **Wiring:** the conductor owns one `Board`, injected into every
+`agent.Manager` (`Manager.Board`) so every turn records liveness; it exposes
+the board through the piggyback bg line, awaited-dispatch progress, the disk
+mirror, and its own watcher goroutine (see "Conductor MCP tools").
 
 **Ollama watcher** (`Watcher`): a best-effort background goroutine that
 periodically checks cross-agent activity and writes health observations back
@@ -2311,7 +1564,7 @@ to the board via `SetWatcherNote`. `Watcher{BaseURL, Model, KeepAlive, Board,
 Interval, Stall}` configures the endpoint, chat model, construction-time
 `[ollama].keep_alive`, target board, poll cadence (0
 defaults to 15s), and mechanical idle threshold (0 defaults to
-`DefaultStall`). Both conductor and REPL wire `Stall` from the already-existing
+`DefaultStall`). The conductor wires `Stall` from the
 `[watch].stall_threshold_seconds` setting. `Run(ctx)` polls until context
 cancellation; poll errors are deliberately swallowed so a down ollama cannot
 spam or crash the session.
@@ -2338,26 +1591,7 @@ failure leaves the previous note untouched. This gate, structured prompt,
 verdict parser, and graceful degradation are covered by pure classification
 tests plus `httptest` watcher tests.
 
-**Live renderer** (`LiveRenderer`): a TTY-aware refresh loop that repaints
-the board in place on a ticker. `NewLiveRenderer(w io.Writer, b *Board, stall
-time.Duration)` builds a renderer targeting writer `w`, reading from board
-`b` with stall timeout `stall`. On a TTY it uses ANSI cursor movement to
-clear previous frames in place (`\033[<n>A` to move up n lines, `\r\033[K` to
-clear each line); on a non-TTY (e.g., a buffer) it appends frames (quiet
-cadence for logging). `Start()` begins a repainting goroutine that calls
-`paint()` every second until `Stop()`. `paint()` is the single testable frame
-method: it snapshots the board, renders it via `Render`, acquires a mutex to
-serialize writes, and updates a counter tracking lines painted for next-frame
-cursor repositioning. `Stop()` closes the internal stop channel, waits for
-the goroutine to exit, and paints a final frame; a `sync.Once` (`stopOnce`)
-guards the close so a second `Stop()` call — or a `Stop()` before `Start()`,
-where `l.stop` is still nil — is a safe no-op instead of a
-close-of-closed-channel panic (`TestLiveRendererStopTwiceDoesNotPanic`).
-Tests set `lr.now` to a fixed clock for deterministic rendering and call
-`paint()` directly against a buffer (non-TTY, so no ANSI codes), asserting
-the rendered output contains expected content.
-
-**Disk mirror + `styx watch` (Task 9, `mirror.go`, `cmd/styx/watch.go`):** a
+**Disk mirror + `styx watch` (`mirror.go`, `cmd/styx/watch.go`):** a
 throttled on-disk copy of the board so a *second, separate* `styx` process
 can render the same live activity without sharing memory with the session
 that's dispatching. `WriteMirror(path, states, note)` marshals a
@@ -2375,51 +1609,31 @@ along with.
 Mirror files live at `~/.config/styx/state/watch/<projectID>.json`
 (`paths.StateDir()/watch/`, created with `paths.EnsureDir`), throttled to
 roughly one write per 2s. **Path-consistency is the whole design constraint:**
-the writer (a REPL session or the `styx mcp` conductor) and the reader (a
-`styx watch` process in another terminal) must independently compute the same
-path, with no message passed between them. `newREPLSession(a, repos...)` has
-*two* seed-resolution paths and both must be matched:
+the writer (the `styx mcp` conductor) and the reader (a `styx watch` process
+in another terminal) must independently compute the same path, with no
+message passed between them. `newConductorDeps` resolves the project once
+via `resolveGlobalTarget("")` — the server's launch directory, which the
+launcher sets to the focus repo — and keys the mirror on its ID.
 
-- With an explicit repo arg (`styx repl otherRepo`), `seed` resolves via
-  `target.Resolve(target.Spec{Alias: repos[0]})` — by registered name/prefix/
-  path, **not** the process's cwd — and the mirror is keyed on `seed.ID`.
-- With no repo arg (bare `styx repl`), `seed` resolves via
-  `resolveGlobalTarget("")` (the process's cwd), matching `newConductorDeps`'s
-  identical `resolveGlobalTarget("")` call (the server's launch-directory
-  project, per `managerFor`'s existing cwd convention).
-
-Either way `seed` (not the mutable `s.focus`, which `/focus` can move to a
-different bound repo mid-session) is resolved once, before the session
-struct exists, so the mirror path never drifts under a running session.
-
-`cmdWatch` (`cmd/styx/watch.go`) mirrors both branches via a small helper,
+`cmdWatch` (`cmd/styx/watch.go`) matches that through a small helper,
 `watchProjectID(args []string)`: a non-empty first positional arg resolves
-through the identical `target.Resolve(target.Spec{Alias: args[0]})` call the
-REPL's explicit-repo path uses, so `styx watch otherRepo` agrees with a
-`styx repl otherRepo` session launched from *any* directory; with no args it
-falls back to the same `resolveGlobalTarget("")` cwd resolution as the bare
-REPL and the conductor. `watchMirrorPath(args)` joins that ID onto
-`paths.StateDir()/watch/<id>.json`. (An earlier version of `cmdWatch` always
-called `resolveGlobalTarget("")` regardless of arguments — silently
-mismatching a `styx watch otherRepo` invocation against an explicit-repo REPL
-session; `watchProjectID` closes that gap and is covered by
-`TestWatchProjectIDMatchesREPLAliasResolution` /
-`TestWatchProjectIDNoArgsMatchesCwdResolution` in `cmd/styx/watch_test.go`.)
+through `target.Resolve(target.Spec{Alias: args[0]})`, so `styx watch
+otherRepo` agrees with a `styx otherRepo` session launched from *any*
+directory; with no args it falls back to the same `resolveGlobalTarget("")`
+cwd resolution as the conductor. `watchMirrorPath(args)` joins that ID onto
+`paths.StateDir()/watch/<id>.json`. Both branches are covered by
+`TestWatchProjectIDMatchesAliasResolution` /
+`TestWatchProjectIDNoArgsMatchesCwdResolution` in `cmd/styx/watch_test.go`.
 
-Writers call the throttle from the dispatch event path: the REPL's
-`printEvent` (every streamed event) and, for the quiet parallel fan-out
-(where `onEvent` is `nil` and `printEvent` never fires), a dedicated
-one-second ticker (`startMirrorTicker`) bracketing the `LiveRenderer` span.
-The conductor calls it from every `dispatch` task's `runFn` closure —
-awaited and background spawns alike now route through the registry, and
+The conductor writes the mirror from every `dispatch` task's `runFn` closure —
+awaited and background spawns alike route through the registry, and
 each brackets its `Dispatch` call with explicit `d.mirrorNow()` calls before
 and after. A mechanical pulse goroutine
 in the conductor (`conductorDeps.pulse`, 1s tick) refreshes the throttled
 mirror whenever any agent or task is live and writes one unthrottled final
 frame on the live→idle transition — `styx watch` is live mid-run for
-background and awaited dispatches alike, with no ollama dependency. (This
-closes the Task-9 deferred limitation from the 2026-07-07 observability
-plan.) `cmdWatch` is a read-only loop:
+background and awaited dispatches alike, with no ollama dependency.
+`cmdWatch` is a read-only loop:
 resolve the project via `watchMirrorPath(args)`, `ReadMirror` it, clear the
 screen, render via `activity.Render(states, note, stall, time.Now())`, sleep
 ~1s, repeat; a missing mirror (`errors.Is(err, fs.ErrNotExist)`) prints `(no
@@ -2427,27 +1641,22 @@ live activity …)` and returns nil rather than erroring. `stall` comes from
 `watchStallThreshold()`, a pure `config.LoadRouting()` TOML parse (no
 `loadApp()`/sqlite wiring) that returns `routing.Watch.StallThreshold()`, so
 a cross-process `styx watch` flags stalls at the same configured threshold
-as the in-process REPL `/watch` and inline `LiveRenderer` (both of which read
-`routing.Watch.StallThreshold()` too) instead of always using
+as the conductor's watcher instead of always using
 `activity.DefaultStall` (90s); a missing or unparsable routing.toml falls
 back to `activity.DefaultStall` silently, since `watch` is a read-only viewer
 that must keep working without a config. Because `cmdWatch` never calls
 `loadApp()` (no routing/budget/sqlite wiring beyond that one pure TOML
 parse), `watch` is registered in `cmd/styx/dispatch.go`'s pre-`loadApp`
-switch, alongside `runs`.
+switch.
 
-**Mirror cleanup on session end:** both writers remove their mirror file when
-they stop, so a later `styx watch` shows the `(no live activity …)` nudge
-instead of replaying the last session's final frame. The REPL's `cleanup()`
-(`cmd/styx/repl.go`, run via `defer` in both the interactive and one-shot
-dispatch paths) does `os.Remove(mirrorPath)` after closing bound bundles,
-using the exact path captured when `s.mirror` was built; `fs.ErrNotExist` is
-ignored (nothing to clean up), any other error is narrated via `logStatus`
-and never fails cleanup. The conductor mirrors this: `conductorDeps` carries
+**Mirror cleanup on session end:** the conductor removes its mirror file when
+it stops, so a later `styx watch` shows the `(no live activity …)` nudge
+instead of replaying the last session's final frame. `conductorDeps` carries
 `mirrorPath` alongside `mirror`, and `cmdMCP` (`cmd/styx/mcp.go`) calls
 `d.removeMirror()` right after `srv.Serve(...)` returns, before propagating
 its error — so the file is gone whether the server exits cleanly or the host
-closes stdin.
+closes stdin. `fs.ErrNotExist` is ignored; any other error is narrated via
+`logStatus`.
 
 ## Updates (internal/update)
 
@@ -2477,76 +1686,42 @@ otherwise, no-op when quiet. One `Tracker` per invocation; `Stage` lifecycle
 is Done/Fail/Info, opening a stage implicitly closes the previous one. All
 lines prefixed `[styx]` on stderr.
 
-## Secrets (internal/config/secrets*.go)
-
-`internal/config/secrets.go` is the portable front: name validation, the
-`ErrSecretNotFound` / `ErrSecretsUnsupported` sentinels, `SecretStoreName()`,
-and the public `Secret`/`SetSecret`/`DeleteSecret` API, which delegate to
-per-OS backends. `secrets_darwin.go` talks to the macOS Keychain via the
-`security` CLI (service `styx`); `secrets_windows.go` talks to the Windows
-Credential Manager via `danieljoos/wincred` (pure Go, target prefix `styx/`);
-`secrets_other.go` fails every call with `ErrSecretsUnsupported` — secrets are
-**never** written to disk or env as a fallback. Each backend defines a
-`secretStore` name constant ("macOS Keychain" / "Windows Credential Manager" /
-"") surfaced by `SecretStoreName()`.
-
-The `migrate-secrets` verb moves plaintext env vars out of shell rc files into
-the platform store; it errors immediately (`ErrSecretsUnsupported`) on
-platforms with no store, and its prompts/summary name the platform store. For
-each secret-shaped export (matching
-`_API_KEY|_TOKEN|_SECRET`), the verb prompts the user to confirm, stores the value
-in the platform store, **deletes the line entirely** from the rc file (no commented copy;
-removal is per-occurrence — a declined duplicate of an identical line survives),
-writes a one-time `<rc>.styx-bak` backup (0600) if not already present, and sets
-the rc file to 0600 perms (atomic tmp+rename). After successful migration, prints
-a note that old values may survive in shell history and Time Machine — users
-should rotate the migrated keys.
-
 ## On-disk layout
 
 ```
-~/.config/styx/routing.toml                 routing rules + caps (user-edited)
-                                             plus brain/tier defaults for REPL routing
+~/.config/styx/routing.toml                 caps, local models, conductor settings,
+                                             PR-drafting rules (user-edited)
+~/.config/styx/guidance.md                  conductor guidance (user-edited)
 ~/.config/styx/models.json                  model discovery cache timestamp + results
 ~/.config/styx/projects.toml                project registry (auto-managed)
 ~/.config/styx/state/usage.db               sqlite usage log (WAL + busy_timeout)
 ~/.config/styx/state/memory/<id>.db         per-project memory sqlite
 ~/.config/styx/state/memory/global.db       shared cross-project memory
-~/.config/styx/state/audit/<id>/*.jsonl     per-session REPL audit trails
 ~/.config/styx/state/threads/<id>.json      agent-thread state
 ~/.config/styx/state/tasks/<run-id>.json    background-task state mirrors (crash honesty)
-~/.config/styx/state/intel/<id>/index.json  per-project codebase intel
-<project>/.claude/context.md                rendered intel (Claude Code loads it)
-<project>/.styx/runs/<run-id>/state.json    pipeline state
-<project>/styx/research, styx/debug, styx/plans
-                                             briefs + debug reports + plans (per-project config)
-<project>/styx/dead-code                    dead-code verification reports (fixed pathway dir)
-<project>/styx/map-impact                  impact-map reports (fixed pathway dir)
-<project>/styx/cross-repo                  guarded multi-root link reports (fixed pathway dir)
+~/.config/styx/state/watch/<id>.json        live dispatch-board mirror (removed on exit)
+~/.config/styx/state/conductor-settings.json  Claude Code settings for conductor sessions
+<project>/styx/guidance.md                  optional per-repo guidance override
+<project>/graphify-out/                     knowledge-graph artifacts (when graphify is installed)
 ```
+
+State left behind by removed features is not cleaned up automatically and
+can be deleted: `state/intel/`, `state/audit/`, `state/inline-activity.jsonl`,
+`<project>/.styx/runs/`, `<project>/.claude/context.md`, and the
+`<project>/styx/{research,debug,plans,dead-code,map-impact,cross-repo}`
+report directories.
 
 ## Testing conventions
 
 Table-driven tests with `t.Run`; `httptest` fakes for ollama; channel/router
 tests use in-memory stubs (`BudgetSource`, fake channels); `testdata/` holds
-fixtures (`routing/`, `brain/`, plus `fakeagent` once agent threads land).
-`TestRoutingAccuracy` is env-gated behind `STYX_BRAIN_IT=1` and runs the real
-local ollama brain against `testdata/brain/utterances.json` (192 labelled utterances, 8 also
-carrying a `want_risk` label); it reports routing accuracy, risk-emission accuracy, and a folded
-gate accuracy, and should be run only where ollama is up and the brain model (`qwen2.5-coder:7b`) is
-pulled. `make test` = `go test ./...`.
-It is the **canonical** routing-accuracy gate. For fast prompt iteration only,
-`eval/promptfoo/` holds a byte-faithful promptfoo harness (dev tool, run via
-`npx`, no `go.mod` deps) that replicates the brain's `/api/chat` request and the
-gate's match logic and generates its tests from the same `utterances.json` — so
-it can't disagree with the gate. `eval/promptfoo/braindump` regenerates the
-harness's code-mirrored artifacts from `cards.go`/`action.go`/`prompt.go`; rerun
-it after editing those so the eval never drifts.
+shared fixtures (`routing/`, and `fakeagent`, a scriptable stand-in for the
+`claude`/`codex` CLIs). `make test` = `go test ./...`.
 
 `e2e/` (build tag `e2e`, run via `make e2e`) is the regression net: it builds
 `./bin/styx`, then drives a real `styx mcp` subprocess over stdio JSON-RPC
 exactly as a conductor would — `initialize`, `tools/list`, `tools/call` for
-`route`/`budget_status`/`dispatch`/`thread_status` — with `testdata/fakeagent`
+`budget_status`/`dispatch`/`thread_status`/`collect` — with `testdata/fakeagent`
 installed as both `claude` and `codex` on an isolated `PATH`, and `HOME`/
 `XDG_CONFIG_HOME` pointed at a fresh `t.TempDir()` so no real config or
 subscription quota is touched. The launch project is a throwaway git repo
@@ -2562,20 +1737,7 @@ transition to `status:"done"` with the fakeagent's text once its
 and no `bg` line once the result is claimed. This is hermetic by default: no
 Docker (a plain subprocess + fake-CLIs-on-PATH gives the same isolation for a
 single-binary CLI without the image/build overhead), no network beyond a
-possibly-absent local ollama, and no real AI-CLI calls. `TestLearnScorecardSeesDispatchOutcomes` closes the
-learning loop across two separate processes sharing one isolated config: a
-`dispatch` call over the `styx mcp` subprocess writes an outcome row to the
-isolated `usage.db`, then a second, independently-spawned `styx learn
---scorecard` process — with `HOME`/`XDG_CONFIG_HOME`/`PATH` reconstructed from
-`filepath.Dir(proj)` to match the server's env — reads that same db and
-renders the aggregated `claude × trivial: 1/1 clean` cell (a message ≤50
-chars tags the `trivial` signal); no ollama is involved since `--scorecard`
-is the deterministic aggregation layer. `TestLiveSmoke` is
+possibly-absent local ollama, and no real AI-CLI calls. `TestLiveSmoke` is
 skipped unless `STYX_E2E_LIVE=1`, in which case it runs `styx doctor` and a
-live ollama one-shot dispatch through the real routing brain model — meant to
+live ollama one-shot dispatch through the configured local model — meant to
 be run manually and rarely, since it consumes real quota/local resources.
-
-## Planned work
-
-Checkpoint B dogfooding and later safety/provenance/trust hardening are tracked
-in `docs/superpowers/plans/2026-06-12-styx-repl-orchestrator.md`.

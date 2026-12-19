@@ -54,51 +54,6 @@ func prDraftRouter() *router.Router {
 	}}, nil)
 }
 
-func TestBuildRunnerNoPublishFlagsSkipDraftModels(t *testing.T) {
-	bin := t.TempDir()
-	if err := os.WriteFile(filepath.Join(bin, "git"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
-
-	model := &prDraftTestChannel{respond: func(channel.Request) channel.Response {
-		return channel.Response{Text: `{}`}
-	}}
-	a := &app{
-		router: prDraftRouter(),
-		channels: map[string]channel.Channel{
-			"ollama": model,
-			"claude": model,
-		},
-	}
-	proj := project.Project{ID: "p1", Path: t.TempDir(), Language: "go"}
-	tests := []struct {
-		name       string
-		noPR       bool
-		noPush     bool
-		wantPushed bool
-	}{
-		{name: "no pr", noPR: true, wantPushed: true},
-		{name: "no push", noPush: true},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			model.calls = 0
-			runner := buildRunner(a, proj, "run", "fix parser", false, tt.noPR, tt.noPush)
-			_, pushed, err := runner.RunShip(context.Background(), runner)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if pushed != tt.wantPushed {
-				t.Errorf("pushed = %t, want %t", pushed, tt.wantPushed)
-			}
-			if model.calls != 0 {
-				t.Fatalf("drafting model called %d time(s)", model.calls)
-			}
-		})
-	}
-}
-
 func TestDraftPullRequestFallsBackAndRecordsAttempts(t *testing.T) {
 	repo := initPRDraftRepo(t)
 	state := pipeline.NewState("run-17", "fix parser #17")
@@ -135,7 +90,7 @@ func TestDraftPullRequestFallsBackAndRecordsAttempts(t *testing.T) {
 	}
 	proj := project.Project{ID: "project-1", Path: repo, Language: "go"}
 
-	draft := draftPullRequest(context.Background(), a, proj, state)
+	draft := draftPullRequestWithBase(context.Background(), a, proj, state, "")
 	if draft.Title != "Fix parser handling for #17" || !strings.Contains(draft.Body, "Parser handling is safer.") {
 		t.Fatalf("draft = %+v\n%s", draft, draft.Body)
 	}
@@ -154,40 +109,12 @@ func TestDraftPullRequestFallsBackAndRecordsAttempts(t *testing.T) {
 	if got, err := tracker.ModelCount(context.Background(), "claude", "haiku", time.Hour); err != nil || got != 2 {
 		t.Fatalf("cloud usage count = %d, err=%v", got, err)
 	}
-	outcomes, err := tracker.OutcomesSince(context.Background(), time.Time{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(outcomes) != 4 {
-		t.Fatalf("outcomes = %d, want 4: %+v", len(outcomes), outcomes)
-	}
-	var invalid, escalated int
-	for _, outcome := range outcomes {
-		if !strings.Contains(outcome.Signals, "clerical") || !strings.Contains(outcome.Signals, "verb:pr.") || strings.Contains(outcome.Signals, "complex") {
-			t.Errorf("signals = %q", outcome.Signals)
-		}
-		if outcome.TaskID != "run-17:pr.title" && outcome.TaskID != "run-17:pr.body" {
-			t.Errorf("outcome is not run-rateable: %+v", outcome)
-		}
-		if outcome.ErrorKind == "validation" {
-			invalid++
-		}
-		if strings.Contains(outcome.Note, "escalated=true") {
-			escalated++
-		}
-	}
-	if invalid != 2 || escalated != 2 {
-		t.Errorf("invalid/escalated outcomes = %d/%d, want 2/2", invalid, escalated)
-	}
 	health, err := tracker.ChannelHealth(context.Background(), "ollama", budget.BreakerThreshold, budget.BreakerWindow)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if health.FailuresRecent != 0 || health.CircuitOpen {
 		t.Fatalf("validation rejection polluted transport breaker: %+v", health)
-	}
-	if _, err := tracker.RateOutcome(context.Background(), "run-17:pr.title", true, "useful draft"); err != nil {
-		t.Fatalf("rate run-scoped PR outcome: %v", err)
 	}
 }
 
@@ -278,23 +205,21 @@ func TestDraftPullRequestContextFailureUsesStaticWithoutModels(t *testing.T) {
 	state.Stages[5].Status, state.Stages[5].Attempts = pipeline.StageCompleted, 1
 	proj := project.Project{ID: "project-static", Path: t.TempDir(), Language: "go"}
 
-	draft := draftPullRequest(context.Background(), a, proj, state)
+	draft := draftPullRequestWithBase(context.Background(), a, proj, state, "")
 	if model.calls != 0 || !draft.TitleStatic || !draft.BodyStatic || !draft.Draft {
 		t.Fatalf("model calls/draft = %d / %+v", model.calls, draft)
 	}
 	if draft.Title != "fix parser #8" || !strings.Contains(draft.Body, "Test stage: completed successfully") {
 		t.Fatalf("static draft = %+v\n%s", draft, draft.Body)
 	}
-	outcomes, err := tracker.OutcomesSince(context.Background(), time.Time{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(outcomes) != 2 {
-		t.Fatalf("static outcomes = %d, want 2", len(outcomes))
-	}
-	for _, outcome := range outcomes {
-		if outcome.CLI != "static" || outcome.TaskID == "" || !strings.Contains(outcome.Note, "static_fallback=true") || !strings.Contains(outcome.Signals, "clerical") || !strings.Contains(outcome.Signals, "static-fallback") || !strings.Contains(outcome.Signals, "verb:pr.") {
-			t.Errorf("static outcome = %+v", outcome)
+	// The static path makes no model call, so it must leave no usage behind.
+	for _, ch := range []string{"ollama", "claude"} {
+		st, err := tracker.State(context.Background(), ch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.SessionCount != 0 || st.WeeklyCount != 0 {
+			t.Errorf("static draft recorded %s usage: %+v", ch, st)
 		}
 	}
 }

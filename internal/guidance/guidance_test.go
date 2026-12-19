@@ -41,45 +41,11 @@ func TestLoad(t *testing.T) {
 			"BY DEFAULT",
 			"Agent/Task subagents",
 			"budget ledger",
-			"pipeline_run research",
+			"through dispatch instead",
 		} {
 			if !strings.Contains(Seed, want) {
 				t.Errorf("seed missing %q", want)
 			}
-		}
-	})
-
-	t.Run("unmodified legacy seed upgrades to current", func(t *testing.T) {
-		Load(t.TempDir()) // ensure seeded
-		p, _ := guidanceFile()
-		if err := os.WriteFile(p, []byte(seedV1), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		got, err := Load(t.TempDir())
-		if err != nil {
-			t.Fatalf("Load over legacy seed: %v", err)
-		}
-		if got != Seed {
-			t.Fatalf("legacy unmodified seed must upgrade to current Seed, got:\n%s", got)
-		}
-		b, _ := os.ReadFile(p)
-		if string(b) != Seed {
-			t.Fatalf("guidance file on disk must be rewritten to current Seed")
-		}
-	})
-
-	t.Run("unmodified v2 seed upgrades to current", func(t *testing.T) {
-		Load(t.TempDir()) // ensure seeded
-		p, _ := guidanceFile()
-		if err := os.WriteFile(p, []byte(seedV2), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		got, err := Load(t.TempDir())
-		if err != nil {
-			t.Fatalf("Load over v2 seed: %v", err)
-		}
-		if got != Seed {
-			t.Fatalf("v2 unmodified seed must upgrade to current Seed, got:\n%s", got)
 		}
 	})
 
@@ -102,32 +68,6 @@ func TestLoad(t *testing.T) {
 	})
 }
 
-func TestSeedV3UpgradesToCurrent(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	p, err := guidanceFile()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(p, []byte(seedV3), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	got, err := Load(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got != Seed {
-		t.Fatal("an unmodified v3 seed must upgrade to the current Seed")
-	}
-	for _, want := range []string{"background:true", "collect", "rate_dispatch"} {
-		if !strings.Contains(Seed, want) {
-			t.Fatalf("current Seed must teach %q", want)
-		}
-	}
-}
-
 func TestSeedForbidsPolling(t *testing.T) {
 	for _, want := range []string{"NEVER set a timer or poll", "collect with wait:true", "timeout_s", "background_done", "DONE:"} {
 		if !strings.Contains(Seed, want) {
@@ -136,8 +76,19 @@ func TestSeedForbidsPolling(t *testing.T) {
 	}
 }
 
-func TestSeedV6UpgradesToCurrent(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+// retiredSeedV8 loads the last retired seed, kept as a fixture so the upgrade
+// path is exercised against real shipped bytes rather than only a hash.
+func retiredSeedV8(t *testing.T) []byte {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("testdata", "seed_v8.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func writeGuidance(t *testing.T, content []byte) string {
+	t.Helper()
 	p, err := guidanceFile()
 	if err != nil {
 		t.Fatal(err)
@@ -145,113 +96,88 @@ func TestSeedV6UpgradesToCurrent(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(p, []byte(seedV6), 0o644); err != nil {
+	if err := os.WriteFile(p, content, 0o644); err != nil {
 		t.Fatal(err)
 	}
+	return p
+}
+
+func TestRetiredSeedUpgradesToCurrent(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	p := writeGuidance(t, retiredSeedV8(t))
 	got, err := Load(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got != Seed {
-		t.Fatal("an unmodified v6 seed must upgrade to the current Seed")
+		t.Fatal("an unmodified retired seed must upgrade to the current Seed")
 	}
 	b, err := os.ReadFile(p)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if string(b) != Seed {
-		t.Fatal("v6 guidance file on disk must be rewritten to current Seed")
+		t.Fatal("guidance file on disk must be rewritten to the current Seed")
 	}
 }
 
-func TestSeedV4UpgradesToCurrent(t *testing.T) {
+func TestEditedRetiredSeedIsLeftAlone(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	p, err := guidanceFile()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(p, []byte(seedV4), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	edited := append(retiredSeedV8(t), []byte("\n- my own rule\n")...)
+	p := writeGuidance(t, edited)
 	got, err := Load(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got != Seed {
-		t.Fatal("an unmodified v4 seed must upgrade to the current Seed")
-	}
-	// seedV4 predates the route-gate; the current Seed must explain that the
-	// gated tools are denied by design so a denial doesn't read as a bug.
-	if seedV4 == Seed {
-		t.Fatal("seedV4 must differ from the current Seed (it predates the Gated tools section)")
-	}
-	if !strings.Contains(Seed, "Gated tools") {
-		t.Fatal("current Seed must teach the Gated tools policy")
-	}
-}
-
-func TestSeedV7UpgradesToCurrent(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	p, err := guidanceFile()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(p, []byte(seedV7), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	got, err := Load(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got != Seed {
-		t.Fatal("an unmodified v7 seed must upgrade to the current Seed")
+	if got != string(edited) {
+		t.Fatal("a retired seed with user edits must be returned unchanged")
 	}
 	b, err := os.ReadFile(p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(b) != Seed {
-		t.Fatal("v7 guidance file on disk must be rewritten to current Seed")
+	if string(b) != string(edited) {
+		t.Fatal("a retired seed with user edits must not be rewritten on disk")
 	}
-	// seedV7 predates pipeline_run ship; the current Seed must teach it.
-	if seedV7 == Seed {
-		t.Fatal("seedV7 must differ from the current Seed (it predates the Shipping commits / PRs section)")
+}
+
+func TestRetiredSeedSums(t *testing.T) {
+	if len(retiredSeedSums) != 8 {
+		t.Fatalf("retiredSeedSums has %d entries, want the 8 seeds shipped before the current one", len(retiredSeedSums))
 	}
-	for _, want := range []string{"Shipping commits / PRs", "pipeline_run ship", "gh pr create"} {
-		if !strings.Contains(Seed, want) {
-			t.Fatalf("current Seed must teach %q", want)
+	for sum := range retiredSeedSums {
+		if len(sum) != 64 || strings.ToLower(sum) != sum {
+			t.Errorf("retired seed sum %q is not lowercase hex SHA-256", sum)
 		}
 	}
+	if isRetiredSeed([]byte(Seed)) {
+		t.Fatal("the current Seed must not be listed as retired (Load would rewrite it on every launch)")
+	}
+	if !isRetiredSeed(retiredSeedV8(t)) {
+		t.Fatal("the v8 fixture must hash to a retired seed")
+	}
 }
 
-func TestSeedV5UpgradesToCurrent(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	p, err := guidanceFile()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(p, []byte(seedV5), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	got, err := Load(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got != Seed {
-		t.Fatal("an unmodified v5 seed must upgrade to the current Seed")
-	}
-	for _, want := range []string{"user-preference", "retrospective", "styx learn"} {
+// TestSeedTeachesCurrentSurface pins the parts of the Seed that earlier seeds
+// were replaced to add, and that it no longer points the conductor at tools
+// and pipelines that were removed.
+func TestSeedTeachesCurrentSurface(t *testing.T) {
+	for _, want := range []string{
+		"background:true", "collect", // async dispatch
+		"Gated tools",                                                 // route gate
+		"Shipping commits / PRs", "pipeline_run ship", "gh pr create", // ship pathway
+		"user-preference", "routing-preference", "retrospective", // saved preferences
+	} {
 		if !strings.Contains(Seed, want) {
-			t.Fatalf("current Seed must teach %q", want)
+			t.Errorf("current Seed must teach %q", want)
+		}
+	}
+	for _, gone := range []string{
+		"get_intel", "refresh_intel", "record_usage", "rate_dispatch",
+		"pipeline_run research", "pipeline_run auto", "styx learn",
+	} {
+		if strings.Contains(Seed, gone) {
+			t.Errorf("current Seed still mentions removed %q", gone)
 		}
 	}
 }

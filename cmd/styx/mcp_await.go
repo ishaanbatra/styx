@@ -1,7 +1,6 @@
 package main
 
-// Awaited-dispatch observer (spec: docs/superpowers/specs/
-// 2026-07-08-styx-awaited-dispatch-design.md). An awaited dispatch spawns
+// Awaited-dispatch observer. An awaited dispatch spawns
 // ordinary registry background tasks; awaitTasks watches them until every
 // one is terminal, streaming a board-derived progress line via MCP
 // notifications, then claims each task (results are delivered inline) and

@@ -1,10 +1,7 @@
 package main
 
 import (
-	"bufio"
 	"encoding/json"
-	"os"
-	"path/filepath"
 	"testing"
 )
 
@@ -61,42 +58,6 @@ func TestPreToolDecisionMalformedInputAllows(t *testing.T) {
 	// An entirely empty input is allowed.
 	if deny, _ := preToolDecision(hookInput{}); deny {
 		t.Fatalf("empty input denied; want allow")
-	}
-}
-
-func TestAppendInlineActivity(t *testing.T) {
-	dir := t.TempDir()
-	in := hookInput{ToolName: "Read", CWD: "/repo", SessionID: "sess-1"}
-	if err := appendInlineActivity(dir, in); err != nil {
-		t.Fatalf("append 1: %v", err)
-	}
-	if err := appendInlineActivity(dir, hookInput{ToolName: "Grep", SessionID: "sess-1"}); err != nil {
-		t.Fatalf("append 2: %v", err)
-	}
-
-	path := filepath.Join(dir, "inline-activity.jsonl")
-	f, err := os.Open(path)
-	if err != nil {
-		t.Fatalf("open log: %v", err)
-	}
-	defer f.Close()
-	var lines []map[string]string
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		var rec map[string]string
-		if err := json.Unmarshal(sc.Bytes(), &rec); err != nil {
-			t.Fatalf("line not valid JSON: %v", err)
-		}
-		lines = append(lines, rec)
-	}
-	if len(lines) != 2 {
-		t.Fatalf("got %d lines, want 2 (one per event)", len(lines))
-	}
-	if lines[0]["tool"] != "Read" || lines[0]["session_id"] != "sess-1" || lines[0]["cwd"] != "/repo" {
-		t.Fatalf("line 0 = %v, missing fields", lines[0])
-	}
-	if lines[0]["ts"] == "" {
-		t.Fatalf("line 0 missing timestamp")
 	}
 }
 

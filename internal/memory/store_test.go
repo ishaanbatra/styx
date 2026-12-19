@@ -5,7 +5,6 @@ import (
 	"math"
 	"path/filepath"
 	"testing"
-	"time"
 )
 
 func TestStoreAddAndAll(t *testing.T) {
@@ -135,72 +134,24 @@ func TestTopByKindRanksByConfidenceAndRecency(t *testing.T) {
 	}
 }
 
-func TestConsumedMarking(t *testing.T) {
+func TestDelete(t *testing.T) {
 	s := openTestStore(t)
 	ctx := context.Background()
-	a, _ := s.Add(ctx, Item{Kind: KindRetrospective, Text: "retro A", Embedding: []float32{1}})
-	b, _ := s.Add(ctx, Item{Kind: KindRetrospective, Text: "retro B", Embedding: []float32{1}})
-	got, err := s.UnconsumedByKind(ctx, KindRetrospective)
+	id, err := s.Add(ctx, Item{Kind: KindRoutingPreference, Text: "codex implements", Embedding: []float32{1}})
 	if err != nil {
 		t.Fatal(err)
-	}
-	if len(got) != 2 || got[0].ID != a { // oldest first
-		t.Fatalf("want both unconsumed oldest-first, got %+v", got)
-	}
-	if err := s.MarkConsumed(ctx, []int64{a}); err != nil {
-		t.Fatal(err)
-	}
-	got, _ = s.UnconsumedByKind(ctx, KindRetrospective)
-	if len(got) != 1 || got[0].ID != b {
-		t.Fatalf("consumed retro must be skipped, got %+v", got)
-	}
-	if err := s.MarkConsumed(ctx, nil); err != nil {
-		t.Fatalf("empty MarkConsumed must be a no-op, got %v", err)
-	}
-}
-
-func TestDeleteAndUpdateEvidence(t *testing.T) {
-	s := openTestStore(t)
-	ctx := context.Background()
-	id, _ := s.Add(ctx, Item{Kind: KindRoutingPreference, Text: "old evidence", Embedding: []float32{1}})
-	if err := s.UpdateEvidence(ctx, id, "new evidence"); err != nil {
-		t.Fatal(err)
-	}
-	items, _ := s.All(ctx)
-	if items[0].Text != "new evidence" {
-		t.Fatalf("text must be rewritten, got %q", items[0].Text)
-	}
-	if time.Since(items[0].CreatedAt) > time.Minute {
-		t.Fatal("created_at must be refreshed (dedupe = fresher evidence)")
 	}
 	if err := s.Delete(ctx, id); err != nil {
 		t.Fatal(err)
 	}
-	if items, _ := s.All(ctx); len(items) != 0 {
-		t.Fatalf("deleted item must be gone, got %+v", items)
-	}
-	if err := s.Delete(ctx, 999); err == nil {
-		t.Fatal("deleting an unknown id must error (--forget must not lie)")
-	}
-	if err := s.UpdateEvidence(ctx, 999, "x"); err == nil {
-		t.Fatal("updating an unknown id must error")
-	}
-}
-
-func TestMostSimilar(t *testing.T) {
-	s := openTestStore(t)
-	ctx := context.Background()
-	s.Add(ctx, Item{Kind: KindRoutingPreference, Text: "codex implements", Embedding: []float32{1, 0}})
-	s.Add(ctx, Item{Kind: KindRoutingPreference, Text: "claude reviews", Embedding: []float32{0, 1}})
-	s.Add(ctx, Item{Kind: KindUserPreference, Text: "same vec other kind", Embedding: []float32{1, 0}})
-	it, sim, err := s.MostSimilar(ctx, KindRoutingPreference, []float32{0.9, 0.1})
+	items, err := s.All(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if it.Text != "codex implements" || sim < 0.9 {
-		t.Fatalf("want the codex row with high similarity, got %q sim=%.2f", it.Text, sim)
+	if len(items) != 0 {
+		t.Fatalf("deleted item must be gone, got %+v", items)
 	}
-	if _, sim, _ := s.MostSimilar(ctx, KindDistillation, []float32{1, 0}); sim != 0 {
-		t.Fatalf("no items of the kind => similarity 0, got %.2f", sim)
+	if err := s.Delete(ctx, 999); err == nil {
+		t.Fatal("deleting an unknown id must error (prefs forget must not lie)")
 	}
 }

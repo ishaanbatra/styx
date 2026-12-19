@@ -17,7 +17,7 @@ func cmdUpgrade() error {
 		return err
 	}
 	if !result.Changed() {
-		fmt.Println("routing.toml already up to date (Ollama host + MLX-primary local rules + agy model pin + implement/debug/dead-code/map-impact/cross-repo/PR-drafting verbs + fable tier + conductor host/task cap + watch config present).")
+		fmt.Println("routing.toml already up to date (Ollama host + MLX-primary local rules + agy model pin + PR-drafting rules + fable tier + conductor host/task cap + watch config present).")
 		return nil
 	}
 	if result.GeminiRewrites > 0 {
@@ -28,9 +28,6 @@ func cmdUpgrade() error {
 	}
 	if result.MLXRewrites > 0 {
 		fmt.Printf("Migrated %d seeded PR/grunt rule(s) to MLX primary with Ollama fallback.\n", result.MLXRewrites)
-	}
-	if result.ImplementInjected {
-		fmt.Println("Added the implement verb (codex implements from a plan, claude fallback).")
 	}
 	if result.FableRestored {
 		fmt.Println("Restored the fable tier (suspension lifted; fable now maps to fable).")
@@ -46,18 +43,6 @@ func cmdUpgrade() error {
 	}
 	if result.WatchInjected {
 		fmt.Println("Seeded [watch] stall_threshold_seconds = 90, interval_seconds = 15, ollama_enabled = true.")
-	}
-	if result.DebugInjected {
-		fmt.Println("Added ultraFerdDebug routing (agy sweep, codex + claude reviews).")
-	}
-	if result.DeadCodeInjected {
-		fmt.Println("Added dead-code routing (agy sweep, claude/codex fallback).")
-	}
-	if result.MapImpactInjected {
-		fmt.Println("Added map-impact routing (agy sweep, claude/codex fallback).")
-	}
-	if result.CrossRepoInjected {
-		fmt.Println("Added cross-repo routing (agy multi-root sweep, claude/codex fallback).")
 	}
 	if result.PRDraftInjected {
 		fmt.Println("Added local PR title/body drafting with a haiku fallback.")

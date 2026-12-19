@@ -4,7 +4,6 @@ package codex
 
 import (
 	"context"
-	"os"
 	"os/exec"
 	"strings"
 
@@ -22,9 +21,6 @@ func (c *Channel) BudgetState(ctx context.Context) (channel.Budget, error) {
 }
 
 func (c *Channel) Send(ctx context.Context, req channel.Request) (channel.Response, error) {
-	if req.Interactive {
-		return c.sendInteractive(ctx, req)
-	}
 	return c.sendOneShot(ctx, req)
 }
 
@@ -68,24 +64,6 @@ func codexArgs(req channel.Request) []string {
 	}
 	args = append(args, req.Prompt)
 	return args
-}
-
-func (c *Channel) sendInteractive(ctx context.Context, req channel.Request) (channel.Response, error) {
-	args := []string{}
-	if req.Model != "" {
-		args = append(args, "--model", req.Model)
-	}
-	cmd := exec.CommandContext(ctx, "codex", args...)
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	if req.WorkingDir != "" {
-		cmd.Dir = req.WorkingDir
-	}
-	if err := cmd.Run(); err != nil {
-		return channel.Response{}, classifyExecError(ctx, err)
-	}
-	return channel.Response{}, nil
 }
 
 func estimateTokens(s string) int { return len(s) / 4 }

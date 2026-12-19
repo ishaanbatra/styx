@@ -1,12 +1,11 @@
-// Package pipeline orchestrates the full styx auto <goal> flow:
-// research -> intel -> plan -> execute -> test -> review -> ship.
+// Package pipeline holds the run record shared by ship and PR drafting: the
+// State a publication reads its goal, branch, and test/review stage outcomes
+// from, plus run-id minting for usage attribution. The staged `styx auto`
+// runner that once produced these records is gone; ship builds a State
+// directly and PR drafting renders whatever stage evidence it carries.
 package pipeline
 
 import (
-	"encoding/json"
-	"fmt"
-	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -33,7 +32,8 @@ const (
 // key) load as version 0 and are normalized on read; the field is additive.
 const StateVersion = 1
 
-// State is the per-run record persisted at <project>/.styx/runs/<run-id>/state.json
+// State is one run's record: what was asked, on which branch, and how each
+// stage ended.
 type State struct {
 	RunID        string    `json:"run_id"`
 	Version      int       `json:"version,omitempty"`
@@ -64,45 +64,6 @@ type Stage struct {
 func NewRunID(goal string) string {
 	stamp := time.Now().UTC().Format("20060102-150405")
 	return stamp + "-" + slug(goal)
-}
-
-// RunDir is <project>/.styx/runs/<run-id>
-func RunDir(projectPath, runID string) string {
-	return filepath.Join(projectPath, ".styx", "runs", runID)
-}
-
-// SaveState atomically writes state.json to dir.
-func SaveState(dir string, s *State) error {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	s.UpdatedAt = time.Now().UTC()
-	b, err := json.MarshalIndent(s, "", "  ")
-	if err != nil {
-		return err
-	}
-	p := filepath.Join(dir, "state.json")
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, p)
-}
-
-// LoadState reads state.json from dir.
-func LoadState(dir string) (*State, error) {
-	b, err := os.ReadFile(filepath.Join(dir, "state.json"))
-	if err != nil {
-		return nil, err
-	}
-	var s State
-	if err := json.Unmarshal(b, &s); err != nil {
-		return nil, fmt.Errorf("parse state: %w", err)
-	}
-	if s.Version == 0 {
-		s.Version = StateVersion
-	}
-	return &s, nil
 }
 
 // NewState returns an empty State with the standard 7-stage scaffold.

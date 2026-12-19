@@ -125,145 +125,7 @@ func rewriteBudgetBlock(lines []string) []string {
 	return out
 }
 
-// implementRulesBlock is the v0.3 `implement` verb routing, injected into
-// pre-v0.3 configs by EnsureImplementRules. Kept byte-identical to the block in
-// cmd/styx/default_routing.go so seeded and upgraded configs agree.
-const implementRulesBlock = `
-# ── implement (autonomous code application from a plan) ──
-# Added in v0.3. A detailed plan already exists by this point, so the work is
-# well-scoped: codex is the primary implementer ("faster to a first diff").
-# Ambiguous / multi-file architectural work (the "complex" signal) stays on
-# claude, which reasons more before acting. claude is always the fallback.
-[[rule]]
-verb = "implement"
-signals = ["complex"]
-use  = "claude:sonnet-4-6"
-fallback = ["codex:gpt-5", "claude:opus-4-7"]
-
-[[rule]]
-verb = "implement"
-use  = "codex:gpt-5"
-fallback = ["claude:sonnet-4-6"]
-`
-
-// EnsureImplementRules appends the `implement` verb rules (v0.3) when the config
-// has no `implement` rule yet. Returns the new content and whether it changed.
-// Idempotent: a config that already routes `implement` is returned untouched.
-// Appending is safe because routing is first-match and only `implement` requests
-// match these rules, so their position relative to other verbs is irrelevant.
-func EnsureImplementRules(content string) (string, bool) {
-	if implementVerbRE.MatchString(content) {
-		return content, false
-	}
-	trimmed := strings.TrimRight(content, "\n")
-	return trimmed + "\n" + implementRulesBlock, true
-}
-
-// implementVerbRE matches a routing rule whose verb is "implement".
-var implementVerbRE = regexp.MustCompile(`(?m)^\s*verb\s*=\s*"implement"`)
-
-const debugRulesHeader = `
-# ── debug (ultraFerdDebug: agy sweep, codex+claude review) ──
-`
-
 const agyPinnedTarget = "agy:Gemini 3.1 Pro (High)"
-
-var debugRuleBlocks = []struct {
-	verb  string
-	block string
-}{
-	{"debug.sweep", `[[rule]]
-verb = "debug.sweep"
-use  = "agy:Gemini 3.1 Pro (High)"
-fallback = ["claude:sonnet"]
-`},
-	{"debug.review.codex", `[[rule]]
-verb = "debug.review.codex"
-use  = "codex"
-effort = "high"
-`},
-	{"debug.review.claude", `[[rule]]
-verb = "debug.review.claude"
-use  = "claude:sonnet"
-`},
-}
-
-// EnsureDebugRules appends each missing ultraFerdDebug routing rule. Existing
-// rules are preserved verbatim so a user's custom target is never overwritten.
-func EnsureDebugRules(content string) (string, bool) {
-	missing := make([]string, 0, len(debugRuleBlocks))
-	for _, rule := range debugRuleBlocks {
-		re := regexp.MustCompile(`(?m)^\s*verb\s*=\s*"` + regexp.QuoteMeta(rule.verb) + `"`)
-		if !re.MatchString(content) {
-			missing = append(missing, rule.block)
-		}
-	}
-	if len(missing) == 0 {
-		return content, false
-	}
-	trimmed := strings.TrimRight(content, "\n")
-	return trimmed + "\n" + debugRulesHeader + strings.Join(missing, "\n"), true
-}
-
-const deadCodeRuleBlock = `
-# ── dead-code (agy sweep, deterministic grep, codex spot-check) ──
-[[rule]]
-verb = "dead-code"
-use  = "agy:Gemini 3.1 Pro (High)"
-fallback = ["claude:sonnet", "codex"]
-`
-
-var deadCodeVerbRE = regexp.MustCompile(`(?m)^\s*verb\s*=\s*"dead-code"`)
-
-// EnsureDeadCodeRule appends the dead-code routing rule when absent. Existing
-// custom rules are preserved verbatim and the operation is idempotent.
-func EnsureDeadCodeRule(content string) (string, bool) {
-	if deadCodeVerbRE.MatchString(content) {
-		return content, false
-	}
-	trimmed := strings.TrimRight(content, "\n")
-	return trimmed + "\n" + deadCodeRuleBlock, true
-}
-
-const mapImpactRuleBlock = `
-# ── map-impact (agy dependency trace, codex edge spot-check) ──
-[[rule]]
-verb = "map-impact"
-use  = "agy:Gemini 3.1 Pro (High)"
-fallback = ["claude:sonnet", "codex"]
-`
-
-var mapImpactVerbRE = regexp.MustCompile(`(?m)^\s*verb\s*=\s*"map-impact"`)
-
-// EnsureMapImpactRule appends the map-impact routing rule when absent.
-// Existing custom rules are preserved verbatim and the operation is idempotent.
-func EnsureMapImpactRule(content string) (string, bool) {
-	if mapImpactVerbRE.MatchString(content) {
-		return content, false
-	}
-	trimmed := strings.TrimRight(content, "\n")
-	return trimmed + "\n" + mapImpactRuleBlock, true
-}
-
-const crossRepoRuleBlock = `
-# ── cross-repo (agy multi-root link trace, codex spot-check) ──
-[[rule]]
-verb = "cross-repo"
-use  = "agy:Gemini 3.1 Pro (High)"
-fallback = ["claude:sonnet", "codex"]
-`
-
-var crossRepoVerbRE = regexp.MustCompile(`(?m)^\s*verb\s*=\s*"cross-repo"`)
-
-// EnsureCrossRepoRule appends the cross-repo routing rule when absent.
-// Existing custom rules are preserved verbatim and the operation is idempotent.
-func EnsureCrossRepoRule(content string) (string, bool) {
-	if crossRepoVerbRE.MatchString(content) {
-		return content, false
-	}
-	trimmed := strings.TrimRight(content, "\n")
-	return trimmed + "\n" + crossRepoRuleBlock, true
-}
 
 const prDraftRulesBlock = `
 # ── PR drafting (bounded local prose, one cheap-cloud fallback) ──
@@ -778,16 +640,11 @@ type UpgradeResult struct {
 	GeminiRewrites     int
 	OllamaRewrites     int
 	MLXRewrites        int
-	ImplementInjected  bool
 	FableRestored      bool
 	OllamaHostInjected bool
 	TaskCapInjected    bool
 	HostInjected       bool
 	WatchInjected      bool
-	DebugInjected      bool
-	DeadCodeInjected   bool
-	MapImpactInjected  bool
-	CrossRepoInjected  bool
 	PRDraftInjected    bool
 	AgyPinned          bool
 }
@@ -795,28 +652,26 @@ type UpgradeResult struct {
 // Changed reports whether the routing file was rewritten by any migration.
 func (r UpgradeResult) Changed() bool {
 	return r.GeminiRewrites > 0 || r.OllamaRewrites > 0 || r.MLXRewrites > 0 ||
-		r.ImplementInjected || r.FableRestored ||
+		r.FableRestored ||
 		r.OllamaHostInjected || r.TaskCapInjected || r.HostInjected || r.WatchInjected ||
-		r.DebugInjected || r.DeadCodeInjected || r.MapImpactInjected ||
-		r.CrossRepoInjected || r.PRDraftInjected || r.AgyPinned
+		r.PRDraftInjected || r.AgyPinned
 }
 
 // UpgradeRoutingFile reads routingPath, rewrites gemini:* to agy:default (v0.2),
 // replaces the exact seeded qwen2.5-coder:14b primary and fallback elements with 7b,
-// promotes the four exact seeded local PR/grunt rules from Ollama to MLX,
-// injects the `implement` verb rules if missing (v0.3), restores the seeded fable
-// tier mapping (v0.4), seeds the [ollama] host override, seeds the [conductor]
-// max_background_tasks cap (B1) and interactive host, seeds the [watch] section
-// (C5), injects ultraFerdDebug and
-// dead-code, map-impact, cross-repo, and PR drafting rules, cleans stale budget
-// keys, dedupes fallback arrays,
+// promotes the exact seeded local PR/grunt rules from Ollama to MLX,
+// restores the seeded fable tier mapping (v0.4), seeds the [ollama] host
+// override, seeds the [conductor] max_background_tasks cap (B1) and
+// interactive host, seeds the [watch] section (C5), injects the PR drafting
+// rules, cleans stale budget keys, dedupes fallback arrays,
 // backs up the original to routing.v0.1.toml.bak, and atomically writes the new
 // content.
 // Returns the gemini, seeded-Ollama, and seeded-MLX rewrite counts, whether
-// implement rules were injected, whether the fable tier was restored, whether
-// the Ollama host knob, conductor task cap, conductor host, and [watch] section
-// were injected, whether any debug/read-pathway/PR drafting rules were injected,
-// and whether unpinned agy targets were pinned.
+// the fable tier was restored, whether the Ollama host knob, conductor task
+// cap, conductor host, and [watch] section were injected, whether the PR
+// drafting rules were injected, and whether unpinned agy targets were pinned.
+// Rules for verbs styx no longer has (research, debug, grunt, ...) are left
+// in place in existing files: they are inert, and the file is the user's.
 // Missing-file is not an error.
 func UpgradeRoutingFile(routingPath string) (UpgradeResult, error) {
 	b, err := os.ReadFile(routingPath)
@@ -829,16 +684,11 @@ func UpgradeRoutingFile(routingPath string) (UpgradeResult, error) {
 	newContent, n := RewriteRoutingGeminiToAgy(string(b))
 	newContent, ollamaRewrites := RewriteSeededOllamaModel(newContent)
 	newContent, mlxRewrites := RewriteSeededMLXPrimaries(newContent)
-	newContent, injected := EnsureImplementRules(newContent)
 	newContent, fable := EnsureFableTier(newContent)
 	newContent, ollamaHost := EnsureOllamaHost(newContent)
 	newContent, taskCap := EnsureConductorTaskCap(newContent)
 	newContent, host := EnsureConductorHost(newContent)
 	newContent, watch := EnsureWatchSection(newContent)
-	newContent, debug := EnsureDebugRules(newContent)
-	newContent, deadCode := EnsureDeadCodeRule(newContent)
-	newContent, mapImpact := EnsureMapImpactRule(newContent)
-	newContent, crossRepo := EnsureCrossRepoRule(newContent)
 	newContent, prDraft := EnsurePRDraftRules(newContent)
 	newContent, pinned := EnsureAgyModelPin(newContent)
 	// Use content comparison: skip write if nothing changed at all
@@ -858,11 +708,9 @@ func UpgradeRoutingFile(routingPath string) (UpgradeResult, error) {
 	}
 	return UpgradeResult{
 		GeminiRewrites: n, OllamaRewrites: ollamaRewrites, MLXRewrites: mlxRewrites,
-		ImplementInjected: injected, FableRestored: fable,
+		FableRestored:      fable,
 		OllamaHostInjected: ollamaHost,
 		TaskCapInjected:    taskCap, HostInjected: host, WatchInjected: watch,
-		DebugInjected: debug, DeadCodeInjected: deadCode,
-		MapImpactInjected: mapImpact, CrossRepoInjected: crossRepo,
 		PRDraftInjected: prDraft, AgyPinned: pinned,
 	}, nil
 }

@@ -10,16 +10,13 @@ import (
 	"github.com/ishaanbatra/styx/internal/target"
 )
 
-// TestWatchProjectIDMatchesREPLAliasResolution is the regression test for the
-// Task 9 review finding: `newREPLSession(a, repos...)` resolves an explicit
-// first repo via target.Resolve(target.Spec{Alias: repos[0]}) and keys the
-// disk mirror on the resulting project ID. `styx watch <alias>` must resolve
-// to the identical ID or the two processes silently disagree on a mirror
-// path. This asserts watchProjectID(args) with an alias arg produces exactly
-// the ID that newREPLSession's own resolution call would produce — without
-// needing to spin up a full app/REPL session (which requires ollama/claude
-// channels) — by calling the same target.Resolve seam the REPL uses.
-func TestWatchProjectIDMatchesREPLAliasResolution(t *testing.T) {
+// TestWatchProjectIDMatchesAliasResolution guards the mirror-path contract
+// for `styx <alias>`: the conductor is launched in that repo and keys its
+// disk mirror on the repo's project ID. `styx watch <alias>` must resolve to
+// the identical ID from any directory, or the two processes silently disagree
+// on a mirror path. This asserts watchProjectID(args) with an alias arg
+// produces exactly the ID target.Resolve gives for that alias.
+func TestWatchProjectIDMatchesAliasResolution(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("HOME", t.TempDir())
 
@@ -30,9 +27,9 @@ func TestWatchProjectIDMatchesREPLAliasResolution(t *testing.T) {
 		t.Fatalf("SaveProjects: %v", err)
 	}
 
-	// Run from an unrelated cwd, mirroring the finding's scenario: `styx repl
-	// otherRepo` and `styx watch otherRepo` both invoked from cwd X, where X
-	// is neither otherRepo's path nor a registered project.
+	// Run from an unrelated cwd: `styx otherRepo` and `styx watch otherRepo`
+	// both invoked from cwd X, where X is neither otherRepo's path nor a
+	// registered project.
 	cwd := t.TempDir()
 	oldWd, err := os.Getwd()
 	if err != nil {
@@ -43,10 +40,9 @@ func TestWatchProjectIDMatchesREPLAliasResolution(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chdir(oldWd) })
 
-	// The REPL's own resolution path (repl.go:678, when repos is non-empty).
 	wantProj, err := target.Resolve(target.Spec{Alias: "otherRepo"})
 	if err != nil {
-		t.Fatalf("target.Resolve(REPL path): %v", err)
+		t.Fatalf("target.Resolve(alias): %v", err)
 	}
 	if wantProj.ID != "other-repo-id" {
 		t.Fatalf("sanity check: resolved ID = %q, want other-repo-id", wantProj.ID)
@@ -58,14 +54,14 @@ func TestWatchProjectIDMatchesREPLAliasResolution(t *testing.T) {
 	}
 
 	if gotID != wantProj.ID {
-		t.Fatalf("watch/repl project ID mismatch: watch=%q repl=%q", gotID, wantProj.ID)
+		t.Fatalf("watch/conductor project ID mismatch: watch=%q conductor=%q", gotID, wantProj.ID)
 	}
 }
 
 // TestWatchProjectIDNoArgsMatchesCwdResolution proves the bare `styx watch`
-// case (no positional arg) still resolves the same way as the bare REPL
-// (resolveGlobalTarget("") in both newREPLSession and newConductorDeps): from
-// the project's own directory.
+// case (no positional arg) resolves the same way as the conductor
+// (resolveGlobalTarget("") in newConductorDeps): from the project's own
+// directory.
 func TestWatchProjectIDNoArgsMatchesCwdResolution(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("HOME", t.TempDir())
@@ -105,7 +101,7 @@ func TestWatchProjectIDNoArgsMatchesCwdResolution(t *testing.T) {
 }
 
 // TestWatchMirrorPathUsesStateDir sanity-checks watchMirrorPath's shape:
-// <StateDir>/watch/<projectID>.json, matching the writer side in repl.go and
+// <StateDir>/watch/<projectID>.json, matching the writer side in
 // mcp_conductor.go.
 func TestWatchMirrorPathUsesStateDir(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())

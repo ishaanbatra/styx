@@ -23,7 +23,9 @@ func TestLoadRoutingFile(t *testing.T) {
 		Rules: []Rule{
 			{Verb: "plan", Signals: []string{"complex"}, Use: "claude:opus-4-7", Fallback: []string{"claude:sonnet-4-6"}},
 			{Verb: "plan", Use: "claude:sonnet-4-6", Fallback: []string{"codex:gpt-5", "ollama:qwen2.5-coder:14b"}},
-			{Verb: "review", Parallel: []string{"claude:sonnet-4-6", "codex:gpt-5"}, SynthesizeWith: "claude:sonnet-4-6"},
+			// basic.toml's review rule uses the retired parallel/synthesize_with
+			// keys; it must still load, with those keys ignored.
+			{Verb: "review"},
 		},
 		Models:    defaultModelsForTest(),
 		Brain:     defaultBrainForTest(),
@@ -143,11 +145,10 @@ claude.timeout_minutes = 12
 	if r.Brain.Model != "qwen3:4b" || r.Brain.EmbedModel != "nomic-embed-text" {
 		t.Errorf("brain models = %q/%q", r.Brain.Model, r.Brain.EmbedModel)
 	}
-	if r.Brain.ConfidenceThreshold != 0.6 || r.Brain.ContextThresholdPct != 75 {
-		t.Errorf("brain thresholds = %v/%v", r.Brain.ConfidenceThreshold, r.Brain.ContextThresholdPct)
-	}
-	if r.Brain.FableWeeklyCap != 50 {
-		t.Errorf("FableWeeklyCap = %d", r.Brain.FableWeeklyCap)
+	// confidence_threshold / fable_weekly_cap are retired REPL-brain keys:
+	// they must still parse (old configs carry them) but are ignored.
+	if r.Brain.ContextThresholdPct != 75 {
+		t.Errorf("brain context threshold = %v", r.Brain.ContextThresholdPct)
 	}
 	if r.Tiers["sonnet"] != "sonnet" {
 		t.Errorf("Tiers[sonnet] = %q", r.Tiers["sonnet"])
@@ -173,14 +174,8 @@ func TestBrainDefaultsAppliedWhenSectionMissing(t *testing.T) {
 	if r.Brain.EmbedModel != "nomic-embed-text" {
 		t.Errorf("default embed model = %q", r.Brain.EmbedModel)
 	}
-	if r.Brain.ConfidenceThreshold != 0.5 {
-		t.Errorf("default confidence = %v, want 0.5", r.Brain.ConfidenceThreshold)
-	}
 	if r.Brain.ContextThresholdPct != 70 {
 		t.Errorf("default context threshold = %v, want 70", r.Brain.ContextThresholdPct)
-	}
-	if r.Brain.FableWeeklyCap != 80 {
-		t.Errorf("default fable cap = %d, want 80", r.Brain.FableWeeklyCap)
 	}
 	if r.Tiers["fable"] != "fable" {
 		t.Errorf(`default fable tier = %q, want "fable" (suspension lifted)`, r.Tiers["fable"])
@@ -194,9 +189,7 @@ func defaultBrainForTest() BrainConfig {
 	return BrainConfig{
 		Model:               "qwen2.5-coder:7b",
 		EmbedModel:          "nomic-embed-text",
-		ConfidenceThreshold: 0.5,
 		ContextThresholdPct: 70,
-		FableWeeklyCap:      80,
 	}
 }
 

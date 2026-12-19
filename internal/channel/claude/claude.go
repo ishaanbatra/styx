@@ -1,10 +1,9 @@
 // Package claude implements the Channel interface against the local `claude`
-// CLI (Claude Code). It supports one-shot (-p) and interactive modes.
+// CLI (Claude Code). It runs one-shot (-p) calls.
 package claude
 
 import (
 	"context"
-	"os"
 	"os/exec"
 	"strings"
 
@@ -31,9 +30,6 @@ func (c *Channel) BudgetState(ctx context.Context) (channel.Budget, error) {
 
 // Send implements channel.Channel.
 func (c *Channel) Send(ctx context.Context, req channel.Request) (channel.Response, error) {
-	if req.Interactive {
-		return c.sendInteractive(ctx, req)
-	}
 	return c.sendOneShot(ctx, req)
 }
 
@@ -73,24 +69,6 @@ func claudeArgs(req channel.Request) []string {
 		}
 	}
 	return args
-}
-
-func (c *Channel) sendInteractive(ctx context.Context, req channel.Request) (channel.Response, error) {
-	args := []string{}
-	if req.Model != "" {
-		args = append(args, "--model", req.Model)
-	}
-	cmd := exec.CommandContext(ctx, c.binary(), args...)
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	if req.WorkingDir != "" {
-		cmd.Dir = req.WorkingDir
-	}
-	if err := cmd.Run(); err != nil {
-		return channel.Response{}, classifyExecError(ctx, err)
-	}
-	return channel.Response{}, nil
 }
 
 func (c *Channel) binary() string {

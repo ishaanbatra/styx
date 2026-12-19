@@ -115,16 +115,6 @@ func TestSend_AppendsAddDirWhenWorkingDirSet(t *testing.T) {
 	}
 }
 
-func TestSend_InteractiveNotSupported(t *testing.T) {
-	dir := fakeAgy(t, `echo ok`)
-	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
-	c := New()
-	_, err := c.Send(context.Background(), channel.Request{Model: "default", Prompt: "x", Interactive: true})
-	if err == nil {
-		t.Fatal("expected error for interactive mode")
-	}
-}
-
 func TestSend_MissingBinary(t *testing.T) {
 	t.Setenv("PATH", "/nonexistent")
 	c := New()

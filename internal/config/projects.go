@@ -16,15 +16,11 @@ import (
 
 // Project is one registered code project.
 type Project struct {
-	ID           string   `toml:"id,omitempty"`
-	Name         string   `toml:"name"`
-	Path         string   `toml:"path"`
-	Language     string   `toml:"language"`
-	Description  string   `toml:"description,omitempty"`
-	ResearchDir  string   `toml:"research_dir,omitempty"`
-	DebugDir     string   `toml:"debug_dir,omitempty"`
-	PlansDir     string   `toml:"plans_dir,omitempty"`
-	DefaultVerbs []string `toml:"default_verbs,omitempty"`
+	ID          string `toml:"id,omitempty"`
+	Name        string `toml:"name"`
+	Path        string `toml:"path"`
+	Language    string `toml:"language"`
+	Description string `toml:"description,omitempty"`
 }
 
 type projectsFile struct {

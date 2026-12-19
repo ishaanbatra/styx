@@ -5,10 +5,9 @@ package main
 // a persistent claude/codex/agy thread (or a one-shot local ollama/MLX task) and
 // inspect thread status. Ship-risk dispatches are gated by internal/shipgate
 // before any project is even resolved. See docs/ARCHITECTURE.md "Conductor
-// MCP tools" and the conductor spec (docs/superpowers/specs/).
+// MCP tools".
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -32,10 +31,8 @@ import (
 	"github.com/ishaanbatra/styx/internal/memory"
 	"github.com/ishaanbatra/styx/internal/paths"
 	"github.com/ishaanbatra/styx/internal/pipeline"
-	"github.com/ishaanbatra/styx/internal/progress"
 	"github.com/ishaanbatra/styx/internal/project"
 	"github.com/ishaanbatra/styx/internal/shipgate"
-	"github.com/ishaanbatra/styx/internal/signals"
 	"github.com/ishaanbatra/styx/internal/target"
 )
 
@@ -201,51 +198,28 @@ func (d *conductorDeps) anyLive() bool {
 	return false
 }
 
-// progressFnWriter adapts an MCP progress emitter into the io.Writer a
-// progress.Tracker narrates to (non-TTY mode: one plain line per event).
-// Each complete line becomes one notifications/progress message, so the host
-// sees "Round 2/6: critiquing draft" instead of a silent multi-minute call.
+// progressNotifier serializes MCP progress notifications for one tool call.
 // The count is dimensionless but monotonic, as MCP progress requires.
-type progressFnWriter struct {
-	mu  sync.Mutex
-	fn  func(progress float64, message string)
-	buf []byte
-	n   float64
+type progressNotifier struct {
+	mu sync.Mutex
+	fn func(progress float64, message string)
+	n  float64
 }
 
-func (w *progressFnWriter) Write(p []byte) (int, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.buf = append(w.buf, p...)
-	for {
-		i := bytes.IndexByte(w.buf, '\n')
-		if i < 0 {
-			return len(p), nil
-		}
-		line := strings.TrimSpace(strings.TrimPrefix(string(w.buf[:i]), "[styx] "))
-		w.buf = w.buf[i+1:]
-		if line == "" {
-			continue
-		}
-		w.notifyLocked(line)
-	}
-}
-
-func (w *progressFnWriter) notify(message string) {
+func (w *progressNotifier) notify(message string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.notifyLocked(message)
 }
 
-func (w *progressFnWriter) notifyLocked(message string) {
+func (w *progressNotifier) notifyLocked(message string) {
 	w.n++
 	w.fn(w.n, message)
 }
 
 // startPipelineHeartbeat keeps an otherwise-silent pipeline visible to MCP
-// hosts. It shares progressFnWriter's counter with stage narration so progress
-// values remain monotonic even when a heartbeat and narration race.
-func startPipelineHeartbeat(ctx context.Context, w *progressFnWriter, pipelineName string, interval time.Duration) func() {
+// hosts, emitting a "still running" progress notification every interval.
+func startPipelineHeartbeat(ctx context.Context, w *progressNotifier, pipelineName string, interval time.Duration) func() {
 	heartbeatCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	started := time.Now()
@@ -359,54 +333,19 @@ func registeredProjectNames() string {
 	return strings.Join(names, ", ")
 }
 
-// dispatchSignals tags the dispatch message with routing signals for the
-// outcome row (comma-joined). The conductor picks the cli explicitly, so the
-// signals are recorded for learning, not for routing.
-func dispatchSignals(message string) string {
-	return strings.Join(signals.Extract("dispatch", []string{message}, config.Project{}), ",")
-}
-
-// outcomeErrKind classifies a completed command's error for the outcome row:
-// the channel's classified kind when available, else "other". "" on success.
-func outcomeErrKind(err error) string {
-	if err == nil {
-		return ""
-	}
-	var ce *channel.ClassifiedError
-	if errors.As(err, &ce) {
-		return string(ce.Kind)
-	}
-	return "other"
-}
-
-// dispatchMeta carries what finishDispatch needs to append an outcome row
-// and shape the result map — the post-dispatch bookkeeping shared by the
-// synchronous handler and background task completions.
+// dispatchMeta carries what finishDispatch needs to shape the result map —
+// shared by the synchronous handler and background task completions.
 type dispatchMeta struct {
-	ProjectID  string
-	Thread     string
-	CLI        string
-	Model      string
-	Risk       string
-	Signals    string
-	TaskID     string // "" for sync dispatches
-	Background bool
-	Start      time.Time
+	Thread string
+	CLI    string
+	Model  string
+	Start  time.Time
 }
 
-// finishDispatch appends the outcome row (success and failure alike; record
-// errors are narrated, never fail the dispatch — budget events are already
-// recorded inside Manager.Dispatch) and shapes the dispatch result map.
-func (d *conductorDeps) finishDispatch(ctx context.Context, meta dispatchMeta, res agent.TurnResult, dispatchErr error) (map[string]any, error) {
+// finishDispatch shapes the dispatch result map. Usage is already recorded
+// inside Manager.Dispatch, so there is no bookkeeping left to do here.
+func finishDispatch(meta dispatchMeta, res agent.TurnResult, dispatchErr error) (map[string]any, error) {
 	durS := math.Round(time.Since(meta.Start).Seconds()*10) / 10
-	if rerr := d.a.tracker.RecordOutcome(ctx, budget.Outcome{
-		Project: meta.ProjectID, Thread: meta.Thread, TaskID: meta.TaskID,
-		CLI: meta.CLI, Model: meta.Model, Signals: meta.Signals, Risk: meta.Risk,
-		DurationS: durS, TokensIn: res.InputTokens, TokensOut: res.OutputTokens,
-		ErrorKind: outcomeErrKind(dispatchErr), Background: meta.Background,
-	}); rerr != nil {
-		logStatus("outcome record (%s) failed: %v", meta.CLI, rerr)
-	}
 	if dispatchErr != nil {
 		return nil, fmt.Errorf("dispatch %s: %w", meta.CLI, dispatchErr)
 	}
@@ -418,8 +357,6 @@ func (d *conductorDeps) finishDispatch(ctx context.Context, meta dispatchMeta, r
 }
 
 // managerForProject binds an already-resolved project (cached by project ID).
-// pipeline_run's research branch uses it with the server's cwd project, which
-// the pipelines themselves resolve via resolveGlobalTarget.
 func (d *conductorDeps) managerForProject(p project.Project) (*managed, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -629,14 +566,6 @@ func conductorToolsWithHeartbeatInterval(d *conductorDeps, heartbeatInterval tim
 					}); rerr != nil {
 						logStatus("budget record (%s one-shot) failed: %v", in.CLI, rerr)
 					}
-					if rerr := d.a.tracker.RecordOutcome(ctx, budget.Outcome{
-						CLI: in.CLI, Model: model, Signals: dispatchSignals(in.Message),
-						Risk: in.Risk, DurationS: math.Round(time.Since(start).Seconds()*10) / 10,
-						TokensIn: resp.EstTokensIn, TokensOut: resp.EstTokensOut,
-						ErrorKind: outcomeErrKind(err),
-					}); rerr != nil {
-						logStatus("outcome record (%s one-shot) failed: %v", in.CLI, rerr)
-					}
 					if err != nil {
 						return nil, fmt.Errorf("%s dispatch: %w", in.CLI, err)
 					}
@@ -655,29 +584,22 @@ func conductorToolsWithHeartbeatInterval(d *conductorDeps, heartbeatInterval tim
 				if thread == "" {
 					thread = in.CLI
 				}
-				meta := dispatchMeta{
-					ProjectID: m.mgr.ProjectID, Thread: thread, CLI: in.CLI,
-					Model: model, Risk: in.Risk, Signals: dispatchSignals(in.Message),
-					Start: start,
-				}
+				meta := dispatchMeta{Thread: thread, CLI: in.CLI, Model: model, Start: start}
 				spec := agent.DispatchSpec{
 					Thread: in.Thread, CLI: in.CLI, Model: model,
 					Message: attributedMessage(in.Message, in.Risk), ExtraRoots: in.ExtraRoots,
 					ReadOnly: in.Risk == "read",
 				}
 				if in.Background {
-					runFn := func(bctx context.Context, id string) (map[string]any, error) {
+					runFn := func(bctx context.Context, _ string) (map[string]any, error) {
 						// bctx is the server's root context: the task survives
 						// this tool call returning and dies with the server.
 						// The mechanical pulse mirrors mid-run; these brackets
 						// keep the start/end frames prompt.
-						bmeta := meta
-						bmeta.Background = true
-						bmeta.TaskID = id
 						d.mirrorNow()
 						res, derr := m.mgr.Dispatch(bctx, spec, nil)
 						d.mirrorNow()
-						return d.finishDispatch(bctx, bmeta, res, derr)
+						return finishDispatch(meta, res, derr)
 					}
 					id, state := d.reg.Spawn(taskSpec{
 						Project: in.Project, ProjectID: m.mgr.ProjectID, Thread: thread,
@@ -690,17 +612,15 @@ func conductorToolsWithHeartbeatInterval(d *conductorDeps, heartbeatInterval tim
 				// instead of erroring — and observe until terminal, streaming
 				// board-derived progress. Cancellation (host Esc) detaches: the
 				// task keeps running and stays collectible; work is never lost
-				// (spec: awaited = observed background).
+				// (awaited = observed background).
 				if d.reg == nil {
 					return nil, fmt.Errorf("dispatch unavailable (no task registry)")
 				}
-				runFn := func(bctx context.Context, id string) (map[string]any, error) {
-					ameta := meta
-					ameta.TaskID = id
+				runFn := func(bctx context.Context, _ string) (map[string]any, error) {
 					d.mirrorNow()
 					res, derr := m.mgr.Dispatch(bctx, spec, nil)
 					d.mirrorNow()
-					return d.finishDispatch(bctx, ameta, res, derr)
+					return finishDispatch(meta, res, derr)
 				}
 				id, _ := d.reg.Spawn(taskSpec{
 					Project: in.Project, ProjectID: m.mgr.ProjectID, Thread: thread,
@@ -807,9 +727,9 @@ func conductorToolsWithHeartbeatInterval(d *conductorDeps, heartbeatInterval tim
 		{
 			Name:        "pipeline_run",
 			Serial:      true,
-			Description: "Run a styx pipeline: research | review | intel | auto | debug | ship. debug is ultraFerdDebug: an agy repository sweep plus independent codex/claude review, diagnosis-only with no edits. auto ships (branch→push→PR) and requires the confirm_token handshake. ship publishes the current branch's committed work as a validated PR (truth-rendered body, static fallback) and requires the confirm_token handshake.",
+			Description: "Run a styx pipeline. ship is the only pipeline: it publishes the current branch's committed work as a validated PR (truth-rendered body, static fallback) and requires the confirm_token handshake.",
 			InputSchema: map[string]any{"type": "object", "properties": map[string]any{
-				"pipeline":      map[string]any{"type": "string", "enum": []string{"research", "review", "intel", "auto", "debug", "ship"}},
+				"pipeline":      map[string]any{"type": "string", "enum": []string{"ship"}},
 				"arg":           map[string]any{"type": "string"},
 				"confirm_token": map[string]any{"type": "string"},
 			}, "required": []string{"pipeline"}},
@@ -822,126 +742,34 @@ func conductorToolsWithHeartbeatInterval(d *conductorDeps, heartbeatInterval tim
 				if err := json.Unmarshal(raw, &in); err != nil {
 					return nil, fmt.Errorf("pipeline_run args: %w", err)
 				}
-				switch in.Pipeline {
-				case "research", "review", "intel", "auto", "debug", "ship":
-				default:
-					return nil, fmt.Errorf("unknown pipeline %q", in.Pipeline)
+				if in.Pipeline != "ship" {
+					return nil, fmt.Errorf("unknown pipeline %q (ship is the only pipeline; use dispatch for research, review, and debugging)", in.Pipeline)
 				}
-				if in.Pipeline == "auto" || in.Pipeline == "ship" {
-					action := "pipeline:" + in.Pipeline
-					res, err := d.gate.Check(action, in.ConfirmToken)
-					if err != nil {
-						return nil, err
-					}
-					if !res.Allowed {
-						return res, nil // brain reads token+message from the result
-					}
-				}
-				// Long pipelines narrate rounds to the host when it asked for
-				// progress (params._meta.progressToken) — a 20-minute research
-				// run must not look identical to a hang.
-				prog := d.a.progress
-				if fn, ok := mcpserver.ProgressFn(ctx); ok {
-					progressWriter := &progressFnWriter{fn: fn}
-					prog = progress.New(progressWriter, false, false)
-					stopHeartbeat := startPipelineHeartbeat(ctx, progressWriter, in.Pipeline, heartbeatInterval)
-					defer stopHeartbeat()
-				}
-				switch in.Pipeline { // same calls as the REPL pipelines map (repl.go:625)
-				case "research":
-					if err := cmdResearch(ctx, d.a, prog, []string{in.Arg}); err != nil {
-						return nil, fmt.Errorf("pipeline research: %w", err)
-					}
-					// Mirror the REPL's research entry: index the newest brief
-					// into project memory for recall. Best-effort like
-					// indexNewestBrief itself — failures are narrated on
-					// stderr, never fail the already-completed research.
-					if proj, err := resolveGlobalTarget(""); err != nil {
-						logStatus("pipeline research: brief not indexed: %v", err)
-					} else if m, err := d.managerForProject(proj); err != nil {
-						logStatus("pipeline research: brief not indexed: %v", err)
-					} else {
-						indexNewestBrief(ctx, m.mem, d.emb, filepath.Join(proj.Path, proj.ResearchDir))
-					}
-				case "debug":
-					if err := cmdDebug(ctx, d.a, prog, []string{in.Arg}); err != nil {
-						return nil, fmt.Errorf("pipeline debug: %w", err)
-					}
-					if proj, err := resolveGlobalTarget(""); err != nil {
-						logStatus("pipeline debug: report not indexed: %v", err)
-					} else if m, err := d.managerForProject(proj); err != nil {
-						logStatus("pipeline debug: report not indexed: %v", err)
-					} else {
-						debugDir := proj.DebugDir
-						if debugDir == "" {
-							debugDir = "styx/debug"
-						}
-						indexNewestReport(ctx, m.mem, d.emb, filepath.Join(proj.Path, debugDir))
-					}
-				case "review":
-					if err := cmdReview(ctx, d.a, nil); err != nil {
-						return nil, fmt.Errorf("pipeline review: %w", err)
-					}
-				case "intel":
-					// Mirror the REPL's intel entry (cmdIntel with the focused
-					// project's name): the MCP server's "current" project is
-					// its cwd project — the launcher starts `styx mcp` in the
-					// project dir — resolved via resolveGlobalTarget exactly
-					// like research/review/auto resolve theirs internally.
-					proj, err := resolveGlobalTarget("")
-					if err != nil {
-						return nil, fmt.Errorf("pipeline intel: %w", err)
-					}
-					if err := cmdIntel(ctx, d.a, []string{proj.Name}); err != nil {
-						return nil, fmt.Errorf("pipeline intel: %w", err)
-					}
-				case "auto":
-					if err := cmdAuto(ctx, d.a, []string{in.Arg}); err != nil {
-						return nil, fmt.Errorf("pipeline auto: %w", err)
-					}
-				case "ship":
-					run, err := runShip(ctx, d.a, []string{in.Arg})
-					if err != nil {
-						return nil, fmt.Errorf("pipeline ship: %w", err)
-					}
-					return map[string]any{
-						"pipeline":        in.Pipeline,
-						"done":            true,
-						"pr_url":          run.PRURL,
-						"metadata_errors": append([]string{}, run.MetadataErrors...),
-						"note":            "artifacts under styx/research/, styx/debug/, and styx/plans/; runs ls for pipeline state",
-					}, nil
-				}
-				return map[string]any{"pipeline": in.Pipeline, "done": true,
-					"note": "artifacts under styx/research/, styx/debug/, and styx/plans/; runs ls for pipeline state"}, nil
-			},
-		},
-		{
-			Name: "rate_dispatch",
-			Description: "Rate a recent dispatch outcome as notably good or bad (feeds styx learn). " +
-				"Rate only notable outcomes — not every dispatch.",
-			InputSchema: map[string]any{"type": "object", "properties": map[string]any{
-				"thread_or_task": map[string]any{"type": "string", "description": "thread name or background task id; the most recent matching outcome is rated"},
-				"ok":             map[string]any{"type": "boolean", "description": "true = notably good, false = notably bad"},
-				"note":           map[string]any{"type": "string", "description": "one line on why (optional)"},
-			}, "required": []string{"thread_or_task", "ok"}},
-			Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
-				var in struct {
-					ThreadOrTask string `json:"thread_or_task"`
-					OK           bool   `json:"ok"`
-					Note         string `json:"note"`
-				}
-				if err := json.Unmarshal(raw, &in); err != nil {
-					return nil, fmt.Errorf("rate_dispatch args: %w", err)
-				}
-				if in.ThreadOrTask == "" {
-					return nil, fmt.Errorf("thread_or_task is required")
-				}
-				id, err := d.a.tracker.RateOutcome(ctx, in.ThreadOrTask, in.OK, in.Note)
+				res, err := d.gate.Check("pipeline:"+in.Pipeline, in.ConfirmToken)
 				if err != nil {
 					return nil, err
 				}
-				return map[string]any{"rated": true, "outcome_id": id, "target": in.ThreadOrTask}, nil
+				if !res.Allowed {
+					return res, nil // conductor reads token+message from the result
+				}
+				// Narrate to the host when it asked for progress
+				// (params._meta.progressToken) so a slow ship does not look
+				// identical to a hang.
+				if fn, ok := mcpserver.ProgressFn(ctx); ok {
+					notifier := &progressNotifier{fn: fn}
+					stopHeartbeat := startPipelineHeartbeat(ctx, notifier, in.Pipeline, heartbeatInterval)
+					defer stopHeartbeat()
+				}
+				run, err := runShip(ctx, d.a, []string{in.Arg})
+				if err != nil {
+					return nil, fmt.Errorf("pipeline ship: %w", err)
+				}
+				return map[string]any{
+					"pipeline":        in.Pipeline,
+					"done":            true,
+					"pr_url":          run.PRURL,
+					"metadata_errors": append([]string{}, run.MetadataErrors...),
+				}, nil
 			},
 		},
 		{
@@ -1139,24 +967,18 @@ func conductorToolsWithHeartbeatInterval(d *conductorDeps, heartbeatInterval tim
 					if thread == "" {
 						thread = tin.CLI
 					}
-					meta := dispatchMeta{
-						ProjectID: m.mgr.ProjectID, Thread: thread, CLI: tin.CLI,
-						Model: model, Risk: tin.Risk, Signals: dispatchSignals(tin.Message),
-						Start: time.Now(),
-					}
+					meta := dispatchMeta{Thread: thread, CLI: tin.CLI, Model: model, Start: time.Now()}
 					spec := agent.DispatchSpec{
 						Thread: tin.Thread, CLI: tin.CLI, Model: model,
 						Message: attributedMessage(tin.Message, tin.Risk), ExtraRoots: tin.ExtraRoots,
 						ReadOnly: tin.Risk == "read",
 					}
 					mgr := m.mgr
-					runFn := func(bctx context.Context, id string) (map[string]any, error) {
-						ameta := meta
-						ameta.TaskID = id
+					runFn := func(bctx context.Context, _ string) (map[string]any, error) {
 						d.mirrorNow()
 						res, derr := mgr.Dispatch(bctx, spec, nil)
 						d.mirrorNow()
-						return d.finishDispatch(bctx, ameta, res, derr)
+						return finishDispatch(meta, res, derr)
 					}
 					id, _ := d.reg.Spawn(taskSpec{
 						Project: tin.Project, ProjectID: m.mgr.ProjectID, Thread: thread,

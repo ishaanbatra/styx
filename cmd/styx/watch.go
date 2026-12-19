@@ -14,20 +14,14 @@ import (
 )
 
 // watchProjectID resolves the project ID that `styx watch <args>` should read
-// the mirror for. It MUST agree with newREPLSession's seed resolution
-// (repl.go) for both forms:
+// the mirror for. It MUST agree with how the writer — the `styx mcp` conductor
+// server, which the launcher starts in the focus project's directory — keys
+// its mirror:
 //   - an explicit repo/alias arg resolves via target.Resolve(Spec{Alias:
-//     arg}) — the exact call newREPLSession makes when repos is non-empty —
-//     so `styx watch otherRepo` matches a writer started with `styx repl
-//     otherRepo`, regardless of the reader's own cwd.
+//     arg}), so `styx watch otherRepo` matches a conductor launched with
+//     `styx otherRepo`, regardless of the reader's own cwd.
 //   - no args falls back to resolveGlobalTarget(""), the same cwd-based
-//     resolution the no-arg REPL and the `styx mcp` conductor use at their
-//     own launch time.
-//
-// Note: resolveGlobalTarget(arg) for a non-empty arg is equivalent to
-// target.Resolve(Spec{Alias: arg}) too — target.Resolve's Alias branch
-// ignores Dir/Cwd whenever Alias != "" — but we call target.Resolve directly
-// here to make that equivalence structural rather than incidental.
+//     resolution the conductor server uses at startup.
 func watchProjectID(args []string) (string, error) {
 	if len(args) > 0 && args[0] != "" {
 		p, err := target.Resolve(target.Spec{Alias: args[0]})
@@ -58,12 +52,12 @@ func watchMirrorPath(args []string) (string, error) {
 }
 
 // cmdWatch renders the live dispatch board written by a running styx session
-// (REPL or `styx mcp` conductor) in the current project, or in an optional
-// explicitly named repo (`styx watch <repo>`, matching `styx repl <repo>`).
+// (the `styx mcp` conductor) in the current project, or in an optional
+// explicitly named repo (`styx watch <repo>`, matching `styx <repo>`).
 // It reads the on-disk mirror only — no app/routing/budget wiring — so it is
-// registered in dispatch.go's pre-loadApp switch, next to `runs`.
+// registered in dispatch.go's pre-loadApp switch.
 //
-// The mirror path MUST match what the writer (repl.go / mcp_conductor.go)
+// The mirror path MUST match what the writer (mcp_conductor.go)
 // computes: <StateDir>/watch/<projectID>.json. See watchProjectID above and
 // docs/ARCHITECTURE.md's Activity section.
 func cmdWatch(args []string) error {
@@ -92,8 +86,8 @@ func cmdWatch(args []string) error {
 
 // watchStallThreshold returns the configured stall threshold
 // (routing.toml's [watch] stall_threshold_seconds) so a cross-process `styx
-// watch` flags stalls at the same duration as the in-process REPL /watch and
-// inline LiveRenderer, which both read routing.Watch.StallThreshold(). This is
+// watch` flags stalls at the same duration as the conductor's own watcher,
+// which reads routing.Watch.StallThreshold() too. This is
 // a pure TOML parse (config.LoadRouting) — no loadApp()/sqlite wiring — so
 // `watch` stays registered in dispatch.go's pre-loadApp switch. A missing or
 // broken config falls back to activity.DefaultStall (90s) silently: watch is

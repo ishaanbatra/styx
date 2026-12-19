@@ -7,13 +7,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ishaanbatra/styx/internal/budget"
 	"github.com/ishaanbatra/styx/internal/channel"
 	channelmlx "github.com/ishaanbatra/styx/internal/channel/mlx"
 	"github.com/ishaanbatra/styx/internal/channel/ollama"
 	"github.com/ishaanbatra/styx/internal/config"
 	"github.com/ishaanbatra/styx/internal/router"
-	"github.com/ishaanbatra/styx/internal/signals"
 )
 
 func TestDefaultRouting_NoVersionPins(t *testing.T) {
@@ -55,20 +53,12 @@ func TestDefaultRouting_NoVersionPins(t *testing.T) {
 		strings.Contains(defaultRoutingTOML, "# use  = \"mlx:") {
 		t.Error("seeded routing still contains disabled MLX burn-in comments")
 	}
-	// Agy is intentionally exempt: its subscription CLI remembers the user's
-	// last interactive model, so a pin prevents a sweep from silently using it.
-	agyRules := 0
+	// The seed carries rules only for styx's own model calls (PR drafting);
+	// a rule for a verb styx no longer has would be dead configuration.
 	for _, rule := range r.Rules {
-		if !strings.HasPrefix(rule.Use, "agy:") {
-			continue
+		if rule.Verb != "pr.title" && rule.Verb != "pr.body" {
+			t.Errorf("seeded routing has a rule for %q, which no code routes", rule.Verb)
 		}
-		agyRules++
-		if rule.Use != "agy:Gemini 3.1 Pro (High)" {
-			t.Errorf("seeded %s route uses %q, want sticky-model agy pin", rule.Verb, rule.Use)
-		}
-	}
-	if agyRules == 0 {
-		t.Error("seeded routing has no agy rules")
 	}
 	if r.Models.RefreshIntervalHours == 0 {
 		t.Error("seeded routing missing [models] (defaults not applied?)")
@@ -132,67 +122,6 @@ func TestDefaultChannelsRegistersTimedMLX(t *testing.T) {
 	}
 }
 
-func TestDefaultRouting_DebugRules(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "routing.toml")
-	if err := os.WriteFile(path, []byte(defaultRoutingTOML), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	routing, err := config.LoadRoutingFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r := router.FromConfig(routing, nil)
-	tests := []struct {
-		verb, channel, model, effort string
-	}{
-		{"debug.sweep", "agy", "Gemini 3.1 Pro (High)", ""},
-		{"debug.review.codex", "codex", "", "high"},
-		{"debug.review.claude", "claude", "sonnet", ""},
-	}
-	for _, tt := range tests {
-		t.Run(tt.verb, func(t *testing.T) {
-			got, err := r.Route(context.Background(), router.Request{Verb: tt.verb, Signals: []string{signals.SigDebug}})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got.Channel != tt.channel || got.Model != tt.model || got.Effort != tt.effort {
-				t.Errorf("decision = %+v", got)
-			}
-			if got.BlockedByBudget {
-				t.Error("seeded debug route unexpectedly blocked")
-			}
-		})
-	}
-}
-
-func TestDefaultRoutingReadSweepRules(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "routing.toml")
-	if err := os.WriteFile(path, []byte(defaultRoutingTOML), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	routing, err := config.LoadRoutingFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r := router.FromConfig(routing, nil)
-	for _, verb := range []string{"dead-code", "map-impact", "cross-repo"} {
-		t.Run(verb, func(t *testing.T) {
-			got, err := r.Route(context.Background(), router.Request{Verb: verb})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got.Channel != "agy" || got.Model != "Gemini 3.1 Pro (High)" {
-				t.Errorf("%s decision = %+v", verb, got)
-			}
-			if len(got.Fallback) != 2 || got.Fallback[0].Channel != "claude" || got.Fallback[0].Model != "sonnet" || got.Fallback[1].Channel != "codex" {
-				t.Errorf("%s fallback = %+v", verb, got.Fallback)
-			}
-		})
-	}
-}
-
 func TestDefaultRoutingPRDraftRules(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "routing.toml")
@@ -228,145 +157,5 @@ func TestDefaultRoutingPRDraftRules(t *testing.T) {
 				t.Errorf("complex decision = %+v", got)
 			}
 		})
-	}
-}
-
-func TestDefaultRoutingGruntRules(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "routing.toml")
-	if err := os.WriteFile(path, []byte(defaultRoutingTOML), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	routing, err := config.LoadRoutingFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r := router.FromConfig(routing, nil)
-	for _, tt := range []struct {
-		name    string
-		signals []string
-	}{
-		{name: "trivial", signals: []string{"trivial"}},
-		{name: "ordinary"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := r.Route(context.Background(), router.Request{Verb: "grunt", Signals: tt.signals})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got.Channel != "mlx" || got.Model != channelmlx.DefaultModel {
-				t.Errorf("decision = %+v", got)
-			}
-			if len(got.Fallback) != 1 || got.Fallback[0].Channel != "ollama" || got.Fallback[0].Model != "qwen2.5-coder:7b" {
-				t.Errorf("fallback = %+v", got.Fallback)
-			}
-		})
-	}
-}
-
-func TestGruntMissingMLXFallsBackWithinCall(t *testing.T) {
-	t.Setenv("PATH", t.TempDir())
-	dir := t.TempDir()
-	path := filepath.Join(dir, "routing.toml")
-	if err := os.WriteFile(path, []byte(defaultRoutingTOML), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	routing, err := config.LoadRoutingFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tracker, err := budget.New(filepath.Join(dir, "usage.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = tracker.Close() })
-	ollama := &recordingChannel{}
-	a := &app{
-		router:  router.FromConfig(routing, tracker),
-		tracker: tracker,
-		channels: map[string]channel.Channel{
-			"mlx":    channelmlx.New(),
-			"ollama": ollama,
-		},
-	}
-	resp, picked, err := sendWithFallback(a, context.Background(), "test-project",
-		router.Request{Verb: "grunt", Signals: []string{"trivial"}},
-		channel.Request{Prompt: "say ok"}, true)
-	if err != nil {
-		t.Fatalf("missing MLX must fall through to Ollama: %v", err)
-	}
-	if picked.Channel != "ollama" || picked.Model != "qwen2.5-coder:7b" || resp.Text != "ok" {
-		t.Fatalf("fallback response=%+v picked=%+v", resp, picked)
-	}
-	if ollama.last.Model != "qwen2.5-coder:7b" {
-		t.Errorf("Ollama request model = %q", ollama.last.Model)
-	}
-}
-
-type oneShotFallbackChannel struct {
-	err   error
-	calls int
-}
-
-func (c *oneShotFallbackChannel) Name() string { return "one-shot-fallback-test" }
-
-func (c *oneShotFallbackChannel) BudgetState(context.Context) (channel.Budget, error) {
-	return channel.Budget{}, nil
-}
-
-func (c *oneShotFallbackChannel) Send(context.Context, channel.Request) (channel.Response, error) {
-	c.calls++
-	if c.err != nil {
-		return channel.Response{}, c.err
-	}
-	return channel.Response{Text: "ok"}, nil
-}
-
-type oneShotFallbackBreaker map[string]bool
-
-func (b oneShotFallbackBreaker) Broken(_ context.Context, channel string) bool {
-	return b[channel]
-}
-
-func TestSendWithFallbackSkipsCircuitOpenHop(t *testing.T) {
-	dir := t.TempDir()
-	tracker, err := budget.New(filepath.Join(dir, "usage.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = tracker.Close() })
-
-	primary := &oneShotFallbackChannel{err: os.ErrNotExist}
-	firstFallback := &oneShotFallbackChannel{err: os.ErrInvalid}
-	blocked := &oneShotFallbackChannel{}
-	final := &oneShotFallbackChannel{}
-	r := router.FromConfig(config.Routing{Rules: []config.Rule{{
-		Verb:     "grunt",
-		Use:      "ollama:primary",
-		Fallback: []string{"codex:first", "claude:haiku", "agy:final"},
-	}}}, tracker)
-	r.Breaker = oneShotFallbackBreaker{"claude": true}
-	a := &app{
-		router:  r,
-		tracker: tracker,
-		channels: map[string]channel.Channel{
-			"ollama": primary,
-			"codex":  firstFallback,
-			"claude": blocked,
-			"agy":    final,
-		},
-	}
-
-	resp, picked, err := sendWithFallback(a, context.Background(), "test-project",
-		router.Request{Verb: "grunt"}, channel.Request{Prompt: "say ok"}, true)
-	if err != nil {
-		t.Fatalf("available fallback after circuit-open hop must succeed: %v", err)
-	}
-	if picked.Channel != "agy" || resp.Text != "ok" {
-		t.Fatalf("fallback response=%+v picked=%+v", resp, picked)
-	}
-	if primary.calls != 1 || firstFallback.calls != 1 || blocked.calls != 0 || final.calls != 1 {
-		t.Fatalf("primary/first/blocked/final calls = %d/%d/%d/%d, want 1/1/0/1",
-			primary.calls, firstFallback.calls, blocked.calls, final.calls)
 	}
 }

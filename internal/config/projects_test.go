@@ -13,14 +13,11 @@ func TestSaveAndLoadProjects(t *testing.T) {
 
 	want := []Project{
 		{
-			ID:           ProjectID("/Users/x/Documents/GitHub/ai-ta-backend"),
-			Name:         "hoot-backend",
-			Path:         "/Users/x/Documents/GitHub/ai-ta-backend",
-			Language:     "python",
-			ResearchDir:  "docs/research",
-			DebugDir:     "docs/debug",
-			PlansDir:     "docs/plans",
-			DefaultVerbs: []string{"plan", "build", "review"},
+			ID:          ProjectID("/Users/x/Documents/GitHub/ai-ta-backend"),
+			Name:        "hoot-backend",
+			Path:        "/Users/x/Documents/GitHub/ai-ta-backend",
+			Language:    "python",
+			Description: "course assistant backend",
 		},
 		{
 			ID:       ProjectID("/Users/x/Documents/GitHub/VoiceResumeBot"),

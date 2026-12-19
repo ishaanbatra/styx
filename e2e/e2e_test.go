@@ -169,11 +169,11 @@ func startServer(t *testing.T, extraEnv ...string) (*mcpClient, string) {
 func TestFirstContact(t *testing.T) {
 	c, _ := startServer(t)
 
-	// tools/list: all 14 tools present.
+	// tools/list: all 9 tools present.
 	resp := c.call("tools/list", nil)
 	tools, _ := resp["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 14 {
-		t.Fatalf("want 14 tools, got %d", len(tools))
+	if len(tools) != 9 {
+		t.Fatalf("want 9 tools, got %d", len(tools))
 	}
 	names := map[string]bool{}
 	for _, tool := range tools {
@@ -185,13 +185,7 @@ func TestFirstContact(t *testing.T) {
 		}
 	}
 
-	// route: pure local decision.
-	route, isErr := c.toolCall("route", map[string]any{"task": "implement the retry logic", "verb": "implement"})
-	if isErr || route["channel"] == "" {
-		t.Fatalf("route failed: %v", route)
-	}
-
-	// budget_status: all four channels.
+	// budget_status: every channel, no model call.
 	if _, isErr := c.toolCall("budget_status", map[string]any{}); isErr {
 		t.Fatal("budget_status errored")
 	}
@@ -327,17 +321,6 @@ func TestBackgroundDispatchRoundtrip(t *testing.T) {
 		t.Fatalf("conductor response missing loud completion notice: %v", barrier)
 	}
 
-	// Base MCP tools go through the same decoration path.
-	route, isErr := c.toolCall("route", map[string]any{
-		"task": "summarize the finished work", "verb": "explain",
-	})
-	if isErr {
-		t.Fatalf("route errored: %v", route)
-	}
-	if done, _ := route["background_done"].(string); !strings.Contains(done, "DONE: "+taskID) {
-		t.Fatalf("base-tool response missing loud completion notice: %v", route)
-	}
-
 	// Blocking collect returns the result inline and claims it. The task is
 	// already terminal at this point, so this also covers the immediate path.
 	got, isErr := c.toolCall("collect", map[string]any{
@@ -363,40 +346,5 @@ func TestBackgroundDispatchRoundtrip(t *testing.T) {
 	}
 	if done, ok := all["background_done"]; ok {
 		t.Fatalf("claimed task must not retain a done notice, got %v", done)
-	}
-}
-
-// TestLearnScorecardSeesDispatchOutcomes closes the loop hermetically: a
-// dispatch through the real `styx mcp` subprocess writes an outcome row to
-// the isolated usage.db, and `styx learn --scorecard` (a separate process,
-// same isolated config) aggregates it. No ollama involved (--scorecard is
-// the deterministic layer).
-func TestLearnScorecardSeesDispatchOutcomes(t *testing.T) {
-	c, proj := startServer(t)
-	if _, isErr := c.toolCall("dispatch", map[string]any{
-		"cli": "claude", "message": "reply ok", "risk": "read",
-	}); isErr {
-		t.Fatal("dispatch errored")
-	}
-
-	// Reconstruct the server's isolated env: proj is <home>/demo-proj.
-	home := filepath.Dir(proj)
-	repoRoot, _ := filepath.Abs("..")
-	cmd := exec.Command(filepath.Join(repoRoot, "bin", "styx"), "learn", "--scorecard")
-	cmd.Dir = proj
-	cmd.Env = append(os.Environ(),
-		"HOME="+home,
-		"XDG_CONFIG_HOME="+filepath.Join(home, ".config"),
-		"PATH="+filepath.Join(home, "fakebin")+string(os.PathListSeparator)+os.Getenv("PATH"),
-	)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("styx learn --scorecard: %v\n%s", err, out)
-	}
-	// "reply ok" is ≤50 chars => the trivial signal; the row must aggregate.
-	for _, want := range []string{"claude", "1/1 clean"} {
-		if !strings.Contains(string(out), want) {
-			t.Fatalf("scorecard must show the dispatch outcome (want %q):\n%s", want, out)
-		}
 	}
 }

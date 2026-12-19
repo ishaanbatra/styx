@@ -158,8 +158,8 @@ func selectConductorHost(flagHost, configHost string) (launcher.Host, error) {
 
 // conductorGuidance assembles the final --append-system-prompt content:
 // base guidance, the focus project's registry alias, extra-repo notes, and
-// the two learned-preference sections (the entire application mechanism of
-// styx learn — nothing else consumes learned state), and the commit-attribution
+// the two saved-preference sections (memory_save routing-preference and
+// user-preference items; styx prefs lists and prunes them), and the commit-attribution
 // instruction that standardizes attribution across conductor hosts.
 func conductorGuidance(base, focusName, extraNote, prefs, userPrefs string) string {
 	g := base
@@ -195,7 +195,7 @@ func ensureInteractiveTTY() error {
 	if stdinIsTTY() {
 		return nil
 	}
-	return fmt.Errorf("the conductor needs an interactive terminal (stdin is not a TTY); use a verb like `styx research` or `styx \"<task>\"` for scripted runs")
+	return fmt.Errorf("the conductor needs an interactive terminal (stdin is not a TTY); run `styx` from a terminal, or `styx mcp` to attach the toolbelt to another host")
 }
 
 // resolveLaunchTarget mirrors newREPLSession's seed resolution (repl.go): an
