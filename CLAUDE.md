@@ -96,6 +96,24 @@ go run ./cmd/styx route --explain plan "refactor the loader"  # debug routing
 - New packages get a doc comment explaining their role in the orchestration
 - File writes are atomic (tmp + rename); follow `paths` helpers for locations
 
+## Branches and releases
+
+- `main` is the release branch. Every push to it runs
+  `.github/workflows/release.yml`, which tags the next version and publishes
+  binaries that `styx update` installs. Never push or merge to `main` unless
+  the user asks for a release.
+- `staging` is where finished work collects. Pushing to it only runs
+  `.github/workflows/ci.yml` (vet, tests, GoReleaser snapshot) — the same job
+  the release runs first — and publishes nothing. Branch from `staging` and
+  merge or open pull requests into `staging`.
+- `make promote` releases everything on staging in one go: it fast-forwards
+  `main` to `origin/staging` after checking that ci passed on that commit.
+  Run it only when the user asks. Because it is a fast-forward the two
+  branches stay identical afterwards; never squash-merge staging into main,
+  which would make them diverge.
+- The version bump comes from the commit subjects since the last tag: `feat:`
+  bumps the minor version, anything else the patch.
+
 ## What NOT to do
 
 - Never call provider HTTP APIs directly for claude/codex/agy — always shell

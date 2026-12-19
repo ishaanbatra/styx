@@ -1,4 +1,4 @@
-.PHONY: build test e2e install clean fmt vet
+.PHONY: build test e2e install clean fmt vet promote
 
 BIN_DIR := $(HOME)/bin
 BIN     := styx
@@ -29,3 +29,23 @@ install: build
 
 clean:
 	rm -rf ./bin
+
+# Release everything on staging: fast-forward main to origin/staging. The push
+# to main is what starts the release workflow, so this refuses unless staging
+# already contains main and its ci run passed.
+promote:
+	git fetch origin main staging
+	@if [ "$$(git rev-parse origin/main)" = "$$(git rev-parse origin/staging)" ]; then \
+		echo "promote: staging has nothing main lacks"; exit 1; \
+	fi
+	@if ! git merge-base --is-ancestor origin/main origin/staging; then \
+		echo "promote: origin/staging does not contain origin/main; merge main into staging first"; exit 1; \
+	fi
+	@sha=$$(git rev-parse origin/staging); \
+	result=$$(gh run list --workflow ci.yml --branch staging --commit $$sha --json conclusion --jq '.[0].conclusion') || exit 1; \
+	if [ "$$result" != "success" ]; then \
+		echo "promote: ci on staging $$sha is '$$result', not success"; exit 1; \
+	fi
+	@echo "Releasing these commits:"
+	@git log --oneline origin/main..origin/staging
+	git push origin origin/staging:refs/heads/main
