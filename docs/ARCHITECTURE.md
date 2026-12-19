@@ -331,7 +331,7 @@ Rules match on `verb` + required `signals`; **first match wins**. A rule is
 `use = "channel:model"` with an ordered `fallback` chain. The older
 `parallel` + `synthesize_with` form (the removed `review` verb) is no longer
 supported: those keys are ignored on load and such a rule never matches. No
-match defaults to `ollama:qwen2.5-coder:14b`. Rules may also
+match defaults to `ollama:qwen2.5-coder:7b`. Rules may also
 carry an optional pass-through `effort` string; styx stores it without
 validating provider-specific values and the router copies it onto
 `Decision.Effort`. Bare channel tokens such as `codex` are valid and mean "let

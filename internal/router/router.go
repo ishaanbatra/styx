@@ -87,9 +87,9 @@ func (r *Router) Route(ctx context.Context, req Request) (Decision, error) {
 	idx, rule, ok := r.matchRule(req)
 	if !ok {
 		return Decision{
-			Channel: "ollama", Model: "qwen2.5-coder:14b",
+			Channel: "ollama", Model: "qwen2.5-coder:7b",
 			RuleIdx: -1,
-			Reason:  fmt.Sprintf("no rule matched verb=%q; defaulting to ollama:qwen2.5-coder:14b", req.Verb),
+			Reason:  fmt.Sprintf("no rule matched verb=%q; defaulting to ollama:qwen2.5-coder:7b", req.Verb),
 		}, nil
 	}
 

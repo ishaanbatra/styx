@@ -114,8 +114,8 @@ func TestRoute_NoMatchDefaultsToOllama(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if dec.Channel != "ollama" {
-		t.Errorf("default channel = %s, want ollama", dec.Channel)
+	if dec.Channel != "ollama" || dec.Model != "qwen2.5-coder:7b" {
+		t.Errorf("default target = %s:%s, want ollama:qwen2.5-coder:7b", dec.Channel, dec.Model)
 	}
 }
 
